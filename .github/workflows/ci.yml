@@ -4,13 +4,19 @@ on:
   pull_request:
     paths:
       - 'h5p-lens/**'
-      - '.github/workflows/ci.yml'
+      - 'libhdf5/**'
+      - 'docker/**'
+      - 'actions/**'
+      - '.github/**'
       - 'rust-toolchain.toml'
   push:
     branches: [master]
     paths:
       - 'h5p-lens/**'
-      - '.github/workflows/ci.yml'
+      - 'libhdf5/**'
+      - 'docker/**'
+      - 'actions/**'
+      - '.github/**'
       - 'rust-toolchain.toml'
 
 permissions:
@@ -21,8 +27,42 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      h5p-lens: ${{ github.event_name != 'pull_request' || steps.filter.outputs.h5p-lens == 'true' }}
+      libhdf5: ${{ github.event_name != 'pull_request' || steps.filter.outputs.libhdf5 == 'true' }}
+      scripts: ${{ github.event_name != 'pull_request' || steps.filter.outputs.scripts == 'true' }}
+      zizmor: ${{ github.event_name != 'pull_request' || steps.filter.outputs.zizmor == 'true' }}
+    steps:
+      - name: Filter changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            h5p-lens:
+              - 'h5p-lens/**'
+              - '.github/workflows/ci.yml'
+              - 'rust-toolchain.toml'
+            libhdf5:
+              - 'libhdf5/**'
+              - '.github/workflows/ci.yml'
+            scripts:
+              - 'docker/**'
+              - 'actions/**'
+              - '.github/workflows/ci.yml'
+            zizmor:
+              - '.github/**'
+              - 'actions/**'
+
   h5p-lens:
     name: h5p-lens
+    needs: [changes]
+    if: needs.changes.outputs.h5p-lens == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -49,3 +89,61 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  libhdf5:
+    name: libhdf5
+    needs: [changes]
+    if: needs.changes.outputs.libhdf5 == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check build_hdf5.py and releases.toml
+        run: |
+          python3 -m py_compile libhdf5/build_hdf5.py
+          python3 libhdf5/build_hdf5.py --help >/dev/null
+          python3 libhdf5/build_hdf5.py --list
+          python3 libhdf5/build_hdf5.py --list --json
+          python3 libhdf5/build_hdf5.py --resolve all --json
+          python3 libhdf5/build_hdf5.py --resolve 2.3 --json
+          python3 libhdf5/build_hdf5.py --dry-run 2.3.1
+
+  scripts:
+    name: docker and actions scripts
+    needs: [changes]
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check shell scripts
+        run: |
+          mapfile -t scripts < <(find docker actions -name '*.sh' | sort)
+          bash -n "${scripts[@]}"
+          shellcheck "${scripts[@]}"
+          diff -u docker/install-mold.sh actions/setup-mold/install-mold.sh
+
+  zizmor:
+    name: zizmor
+    needs: [changes]
+    if: needs.changes.outputs.zizmor == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor
+        uses: $/actions/install-tools
+        with:
+          tools: zizmor
+
+      - name: Audit workflows and actions
+        run: zizmor .github actions
