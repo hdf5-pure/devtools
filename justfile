@@ -70,8 +70,8 @@ release-h5p-lens VERSION: (release-crate "h5p-lens" VERSION)
 
 # Tag and push a libhdf5 release (for example: `just release-libhdf5 2.3.1` or `just release-libhdf5 all-2026-12-30`).
 release-libhdf5 SPEC: check
-    python3 libhdf5/build_hdf5.py --resolve {{ quote(trim_start_match(SPEC, "libhdf5-")) }} >/dev/null
-    {{ quote(just_executable()) }} tag-and-push {{ quote("libhdf5-" + trim_start_match(SPEC, "libhdf5-")) }}
+    python3 libhdf5/build_hdf5.py --resolve "{{ trim_start_match(SPEC, "libhdf5-") }}" >/dev/null
+    just tag-and-push "libhdf5-{{ trim_start_match(SPEC, "libhdf5-") }}"
 
 # Tag and push a CI images release (for example: `just release-images 2026-12-30`).
 release-images TAG: check (tag-and-push "ci-images-" + trim_start_match(TAG, "ci-images-"))
@@ -79,13 +79,13 @@ release-images TAG: check (tag-and-push "ci-images-" + trim_start_match(TAG, "ci
 [private]
 release-crate CRATE VERSION: check
     grep -Fxq 'version = "{{ trim_start_match(trim_start_match(VERSION, CRATE + "-v"), "v") }}"' {{ CRATE }}/Cargo.toml || { echo "error: {{ CRATE }}/Cargo.toml version mismatch" >&2; exit 1; }
-    {{ quote(just_executable()) }} tag-and-push {{ quote(CRATE + "-v" + trim_start_match(trim_start_match(VERSION, CRATE + "-v"), "v")) }}
+    just tag-and-push "{{ CRATE }}-v{{ trim_start_match(trim_start_match(VERSION, CRATE + "-v"), "v") }}"
 
 [private]
 tag-and-push TAG:
     test -z "$(git status --porcelain)" || { echo "error: working tree is not clean" >&2; exit 1; }
     test "$(git branch --show-current)" = "master" || { echo "error: release tags must be created from master" >&2; exit 1; }
     ! git rev-parse -q --verify "refs/tags/{{ TAG }}" >/dev/null || { echo "error: tag {{ TAG }} already exists" >&2; exit 1; }
-    git tag {{ quote(TAG) }}
+    git tag "{{ TAG }}"
     git push origin master
-    git push origin {{ quote(TAG) }}
+    git push origin "{{ TAG }}"
