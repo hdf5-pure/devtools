@@ -1,20 +1,20 @@
 # hdf5-pure devtools
 
-Internal CI acceleration tools, prebuilt artifacts, and container images for
-[`hdf5-pure`](https://github.com/hdf5-pure/hdf5-pure). Distributed via GitHub
-Releases and GHCR rather than crates.io.
+Tools and prebuilt artifacts for [`hdf5-pure`](https://github.com/hdf5-pure/hdf5-pure)
+development and CI.
 
 ## Components
 
-| Directory | Tag Pattern | Output |
+| Directory | Tag pattern | Output |
 | --- | --- | --- |
-| [`h5p-lens/`](h5p-lens/) | `h5p-lens-v*` | Prebuilt `h5p-lens` binary (statically linked `libhdf5`) for bounded `HDFGroup/h5lens` corpus sweeps and differential checks |
+| [`h5p-lens/`](h5p-lens/) | `h5p-lens-v*` | `h5p-lens` Linux `x86_64` binary with statically linked `libhdf5` |
 
-## Releasing
+## Development and releases
 
-Tag a release with the component prefix and push:
+Run `just` to list development and release recipes:
 
 ```bash
-git tag h5p-lens-v0.1.0
-git push origin h5p-lens-v0.1.0
+just check
+just build-h5p-lens
+just release-h5p-lens 0.1.0
 ```
