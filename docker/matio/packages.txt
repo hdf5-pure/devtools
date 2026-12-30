@@ -1,0 +1,6 @@
+binutils
+build-essential
+ca-certificates
+curl
+git
+pkg-config

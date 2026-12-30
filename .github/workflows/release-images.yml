@@ -1,0 +1,102 @@
+name: Release CI images
+
+on:
+  push:
+    tags:
+      - 'ci-images-*'
+  workflow_dispatch:
+    inputs:
+      family:
+        description: Image family
+        type: choice
+        default: all
+        options: [all, i686, s390x, matio, miri]
+      push:
+        description: Push built images to GHCR
+        type: boolean
+        default: false
+      tag:
+        description: Image tag (defaults to dev-<sha> on workflow_dispatch)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan image builds
+    runs-on: ubuntu-latest
+    outputs:
+      families: ${{ steps.plan.outputs.families }}
+      tag: ${{ steps.plan.outputs.tag }}
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - name: Determine families, tag, and mode
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_FAMILY: ${{ inputs.family }}
+          INPUT_PUSH: ${{ inputs.push }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$EVENT_NAME" == push ]]; then
+            families='["i686","s390x","matio","miri"]'
+            tag="${REF_NAME#ci-images-}"
+            mode="publish"
+          else
+            if [[ -z "$INPUT_FAMILY" || "$INPUT_FAMILY" == all ]]; then
+              families='["i686","s390x","matio","miri"]'
+            else
+              families="[\"$INPUT_FAMILY\"]"
+            fi
+            tag="${INPUT_TAG:-dev-${GITHUB_SHA::12}}"
+            if [[ "$INPUT_PUSH" == true ]]; then
+              mode="publish"
+            else
+              mode="build"
+            fi
+          fi
+          {
+            echo "families=$families"
+            echo "tag=$tag"
+            echo "mode=$mode"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: mode=$mode tag=$tag families=$families"
+
+  build:
+    name: Image / ${{ matrix.family }}
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        family: ${{ fromJSON(needs.plan.outputs.families) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        if: needs.plan.outputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
+
+      - name: Build image
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          FAMILY: ${{ matrix.family }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: bash docker/build.sh "$MODE" "$FAMILY" "$TAG"
+
+      - name: Log out of GHCR
+        if: always() && needs.plan.outputs.mode == 'publish'
+        run: docker logout ghcr.io
