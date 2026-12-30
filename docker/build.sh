@@ -28,7 +28,17 @@ publish_if_requested() {
     size=$(docker image inspect --format '{{.Size}}' "$image")
     printf 'Image: %s\nSize: %s bytes\n%s\n' "$image" "$size" "$detail"
     if [[ "$command" == publish ]]; then
-        docker push "$image"
+        local attempt
+        for attempt in 1 2 3; do
+            if docker push "$image"; then
+                break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+                return 1
+            fi
+            echo "docker push failed (attempt $attempt/3); retrying in 5s..." >&2
+            sleep 5
+        done
         local digest
         digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image" 2>/dev/null || printf '%s' "$image")
         printf 'Published: %s\nDigest: %s\n%s\n' "$image" "$digest" "$detail"

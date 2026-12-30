@@ -20,11 +20,11 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
-import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -52,8 +52,28 @@ MACHO_MAGICS = {
 }
 
 
+SERIES_HEADER_RE = re.compile(r'^\[series\."([^"]+)"\]$')
+KV_RE = re.compile(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"$')
+
+
 def load_series() -> dict[str, dict[str, str]]:
-    return tomllib.loads(RELEASES_FILE.read_text(encoding="utf-8"))["series"]
+    series: dict[str, dict[str, str]] = {}
+    current: dict[str, str] | None = None
+    for lineno, raw in enumerate(RELEASES_FILE.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        header = SERIES_HEADER_RE.match(line)
+        if header:
+            current = {}
+            series[header.group(1)] = current
+            continue
+        kv = KV_RE.match(line)
+        if kv and current is not None:
+            current[kv.group(1)] = kv.group(2)
+            continue
+        sys.exit(f"unsupported line {lineno} in {RELEASES_FILE}: {raw!r}")
+    return series
 
 
 def lookup_release(name: str) -> dict[str, str]:
@@ -270,9 +290,17 @@ def make_relocatable_macos(prefix: Path) -> None:
 def bundle_windows_zlib(prefix: Path) -> None:
     print("==> bundling vcpkg zlib into install prefix")
     installed = vcpkg_installed()
-    dlls = sorted((installed / "bin").glob("zlib*.dll"))
+    bin_dir = installed / "bin"
+    dlls = sorted(
+        {
+            path
+            for pattern in ("libz*.dll", "zlib*.dll", "z.dll", "z[0-9]*.dll")
+            for path in bin_dir.glob(pattern)
+        }
+    )
     if not dlls:
-        sys.exit(f"no zlib*.dll found under {installed / 'bin'}")
+        found = sorted(p.name for p in bin_dir.glob("*.dll"))
+        sys.exit(f"no zlib DLL found under {bin_dir}: {found}")
     for dll in dlls:
         shutil.copy2(dll, prefix / "bin" / dll.name)
 
