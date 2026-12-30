@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "h5p-lens"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "er",
@@ -290,7 +290,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 [[package]]
 name = "hdf5-metno"
 version = "0.15.5"
-source = "git+https://github.com/CramBL/hdf5-rust?rev=333564911b3a08fe03675a6a9ef4c3d668ca1ce9#333564911b3a08fe03675a6a9ef4c3d668ca1ce9"
+source = "git+https://github.com/hdf5-pure/hdf5-rust?rev=77049c391009818013750c782b729a26f0efce44#77049c391009818013750c782b729a26f0efce44"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -307,7 +307,7 @@ dependencies = [
 [[package]]
 name = "hdf5-metno-derive"
 version = "0.10.2"
-source = "git+https://github.com/CramBL/hdf5-rust?rev=333564911b3a08fe03675a6a9ef4c3d668ca1ce9#333564911b3a08fe03675a6a9ef4c3d668ca1ce9"
+source = "git+https://github.com/hdf5-pure/hdf5-rust?rev=77049c391009818013750c782b729a26f0efce44#77049c391009818013750c782b729a26f0efce44"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -318,7 +318,7 @@ dependencies = [
 [[package]]
 name = "hdf5-metno-src"
 version = "0.10.6"
-source = "git+https://github.com/CramBL/hdf5-rust?rev=333564911b3a08fe03675a6a9ef4c3d668ca1ce9#333564911b3a08fe03675a6a9ef4c3d668ca1ce9"
+source = "git+https://github.com/hdf5-pure/hdf5-rust?rev=77049c391009818013750c782b729a26f0efce44#77049c391009818013750c782b729a26f0efce44"
 dependencies = [
  "cmake",
  "libz-sys",
@@ -327,7 +327,7 @@ dependencies = [
 [[package]]
 name = "hdf5-metno-sys"
 version = "0.12.8"
-source = "git+https://github.com/CramBL/hdf5-rust?rev=333564911b3a08fe03675a6a9ef4c3d668ca1ce9#333564911b3a08fe03675a6a9ef4c3d668ca1ce9"
+source = "git+https://github.com/hdf5-pure/hdf5-rust?rev=77049c391009818013750c782b729a26f0efce44#77049c391009818013750c782b729a26f0efce44"
 dependencies = [
  "hdf5-metno-src",
  "libc",
@@ -344,7 +344,7 @@ dependencies = [
 [[package]]
 name = "hdf5-metno-types"
 version = "0.11.1"
-source = "git+https://github.com/CramBL/hdf5-rust?rev=333564911b3a08fe03675a6a9ef4c3d668ca1ce9#333564911b3a08fe03675a6a9ef4c3d668ca1ce9"
+source = "git+https://github.com/hdf5-pure/hdf5-rust?rev=77049c391009818013750c782b729a26f0efce44#77049c391009818013750c782b729a26f0efce44"
 dependencies = [
  "ascii",
  "cfg-if",
@@ -715,9 +715,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.157"
+version = "1.0.158"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+checksum = "32677bed4724cf5acfc0a6e253be59bdf934239bd35e0e5f7c67966db69bf39a"
 dependencies = [
  "itoa",
  "memchr",

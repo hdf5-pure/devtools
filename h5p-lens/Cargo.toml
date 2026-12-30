@@ -1,6 +1,6 @@
 [package]
 name = "h5p-lens"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -10,12 +10,12 @@ description = "Bounded HDFGroup/h5lens corpus runner and static libhdf5 differen
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 er = "0.14"
-libhdf5 = { package = "hdf5-metno", git = "https://github.com/CramBL/hdf5-rust", rev = "333564911b3a08fe03675a6a9ef4c3d668ca1ce9", features = [
+libhdf5 = { package = "hdf5-metno", git = "https://github.com/hdf5-pure/hdf5-rust", rev = "77049c391009818013750c782b729a26f0efce44", features = [
     "static",
     "zlib",
     "lzf",
 ] }
-libhdf5-sys = { package = "hdf5-metno-sys", git = "https://github.com/CramBL/hdf5-rust", rev = "333564911b3a08fe03675a6a9ef4c3d668ca1ce9" }
+libhdf5-sys = { package = "hdf5-metno-sys", git = "https://github.com/hdf5-pure/hdf5-rust", rev = "77049c391009818013750c782b729a26f0efce44" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "3"
@@ -27,3 +27,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
