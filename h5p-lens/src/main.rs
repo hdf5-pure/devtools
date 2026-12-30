@@ -96,13 +96,50 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             })
         }
         Command::Info { query } => {
-            if !cli.work_dir.exists() {
-                corpus::fetch_corpus(&cli.work_dir, &cli.config, false)
-                    .map_err(|e| e.er_report())?;
-            }
+            corpus::ensure_checkout(&cli.work_dir, &cli.config).map_err(|e| e.er_report())?;
             let output = corpus::format_info(&cli.work_dir, &query).map_err(|e| e.er_report())?;
             print!("{output}");
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Markers { file, args } => {
+            let code = corpus::run_markers(&cli.work_dir, &cli.config, &file, &args)
+                .map_err(|e| e.er_report())?;
+            Ok(exit_code_from_i32(code))
+        }
+        Command::Policy { file, args } => {
+            let code = corpus::run_policy(&cli.work_dir, &cli.config, &file, &args)
+                .map_err(|e| e.er_report())?;
+            Ok(exit_code_from_i32(code))
+        }
+        Command::Explain { file, args } => {
+            let code = corpus::run_explain(&cli.work_dir, &cli.config, &file, &args)
+                .map_err(|e| e.er_report())?;
+            Ok(exit_code_from_i32(code))
+        }
+        Command::Libhdf5Probe {
+            file,
+            hdf5_bindir,
+            args,
+        } => {
+            let code = corpus::run_libhdf5_probe(
+                &cli.work_dir,
+                &cli.config,
+                &file,
+                hdf5_bindir.as_deref(),
+                &args,
+            )
+            .map_err(|e| e.er_report())?;
+            Ok(exit_code_from_i32(code))
+        }
+        Command::Diff { args } => {
+            let code =
+                corpus::run_diff(&cli.work_dir, &cli.config, &args).map_err(|e| e.er_report())?;
+            Ok(exit_code_from_i32(code))
+        }
+        Command::Mutate { args } => {
+            let code =
+                corpus::run_mutate(&cli.work_dir, &cli.config, &args).map_err(|e| e.er_report())?;
+            Ok(exit_code_from_i32(code))
         }
         Command::NativeManifest { file } => {
             let report = match native::collect_manifest(&file, ProbeLimits::default()) {
@@ -116,6 +153,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn exit_code_from_i32(code: i32) -> ExitCode {
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 fn load_bounds(config_path: &Path) -> ProcessBounds {

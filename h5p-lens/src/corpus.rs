@@ -11,6 +11,7 @@ use crate::config::{CorpusConfig, CorpusSettings};
 
 const DEFAULT_PYTHON_VERSION: &str = "3.13";
 const DEFAULT_NUMPY_VERSION: &str = "2.6.0";
+const DEFAULT_PYYAML_VERSION: &str = "6.0.3";
 const STAMP_FILE: &str = ".h5lens-corpus-stamp";
 
 #[derive(Clone, Eq, Er, PartialEq)]
@@ -93,9 +94,16 @@ pub fn generate_corpus(
     let stamp_path = work_dir.join(STAMP_FILE);
     if !force
         && work_dir.join("h5policy/tests/valid").is_dir()
-        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+        && let Ok(existing) = fs::read_to_string(&stamp_path)
     {
-        return Ok(());
+        let matches = if hdf5_bindir.is_some() {
+            existing == stamp
+        } else {
+            existing.starts_with(&corpus_stamp_prefix(&config.corpus))
+        };
+        if matches {
+            return Ok(());
+        }
     }
 
     let python = config
@@ -200,17 +208,230 @@ pub fn format_info(work_dir: &Path, query: &str) -> ErResult<String, CorpusError
     Ok(out)
 }
 
-fn corpus_stamp(s: &CorpusSettings, hdf5_bindir: Option<&Path>) -> String {
+pub fn ensure_checkout(work_dir: &Path, config_path: &Path) -> ErResult<(), CorpusError> {
+    if !work_dir.join("h5policy").is_dir() {
+        fetch_corpus(work_dir, config_path, false)?;
+    }
+    Ok(())
+}
+
+pub fn run_markers(
+    work_dir: &Path,
+    config_path: &Path,
+    file: &Path,
+    args: &[OsString],
+) -> ErResult<i32, CorpusError> {
+    ensure_checkout(work_dir, config_path)?;
+    let resolved = resolve_file(work_dir, file)?;
+    let bin = work_dir.join("build/h5markers");
+    if !bin.is_file() {
+        run_status(
+            Command::new("cmake")
+                .args(["-S"])
+                .arg(work_dir)
+                .arg("-B")
+                .arg(work_dir.join("build")),
+            "cmake configure h5markers",
+        )?;
+        run_status(
+            Command::new("cmake")
+                .arg("--build")
+                .arg(work_dir.join("build"))
+                .args(["--target", "h5markers", "--parallel"]),
+            "cmake build h5markers",
+        )?;
+    }
+    run_passthrough(Command::new(&bin).args(args).arg(resolved), "h5markers")
+}
+
+pub fn run_policy(
+    work_dir: &Path,
+    config_path: &Path,
+    file: &Path,
+    args: &[OsString],
+) -> ErResult<i32, CorpusError> {
+    ensure_checkout(work_dir, config_path)?;
+    let resolved = resolve_file(work_dir, file)?;
+    let has_profile = args.iter().any(|a| {
+        let s = a.to_string_lossy();
+        s == "--profile" || s.starts_with("--profile=")
+    });
+    let mut cmd = Command::new(work_dir.join("tools/h5policy"));
+    if !has_profile {
+        cmd.args(["--profile", "untrusted-strict"]);
+    }
+    cmd.args(args).arg(resolved);
+    run_passthrough(&mut cmd, "h5policy")
+}
+
+pub fn run_explain(
+    work_dir: &Path,
+    config_path: &Path,
+    file: &Path,
+    args: &[OsString],
+) -> ErResult<i32, CorpusError> {
+    ensure_checkout(work_dir, config_path)?;
+    let resolved = resolve_file(work_dir, file)?;
+    let mut cmd = Command::new(work_dir.join("tools/h5explain"));
+    cmd.args(args).arg(resolved);
+    run_passthrough(&mut cmd, "h5explain")
+}
+
+pub fn run_libhdf5_probe(
+    work_dir: &Path,
+    config_path: &Path,
+    file: &Path,
+    hdf5_bindir: Option<&Path>,
+    args: &[OsString],
+) -> ErResult<i32, CorpusError> {
+    ensure_checkout(work_dir, config_path)?;
+    let resolved = resolve_file(work_dir, file)?;
+    let mut cmd = Command::new(work_dir.join("tools/h5policy-probe"));
+    cmd.arg(resolved);
+    if let Some(bindir) = hdf5_bindir {
+        cmd.arg("--hdf5-bindir").arg(bindir);
+    }
+    cmd.args(args);
+    run_passthrough(&mut cmd, "h5policy-probe")
+}
+
+pub fn run_diff(
+    work_dir: &Path,
+    config_path: &Path,
+    args: &[OsString],
+) -> ErResult<i32, CorpusError> {
+    ensure_checkout(work_dir, config_path)?;
+    let mut resolved_args = Vec::with_capacity(args.len());
+    let mut expect_bindir = false;
+    for arg in args {
+        if expect_bindir {
+            resolved_args.push(arg.clone());
+            expect_bindir = false;
+        } else if arg == "--hdf5-bindir" {
+            resolved_args.push(arg.clone());
+            expect_bindir = true;
+        } else if !arg.to_string_lossy().starts_with('-') {
+            resolved_args.push(
+                resolve_file(work_dir, Path::new(arg))
+                    .map(PathBuf::into_os_string)
+                    .unwrap_or_else(|_| arg.clone()),
+            );
+        } else {
+            resolved_args.push(arg.clone());
+        }
+    }
+    run_python_tool(
+        work_dir,
+        config_path,
+        &work_dir.join("tools/h5policy-diff"),
+        &resolved_args,
+    )
+}
+
+pub fn run_mutate(
+    work_dir: &Path,
+    config_path: &Path,
+    args: &[OsString],
+) -> ErResult<i32, CorpusError> {
+    ensure_checkout(work_dir, config_path)?;
+    let mut resolved_args = Vec::with_capacity(args.len());
+    let mut expect_seed = false;
+    for arg in args {
+        if expect_seed {
+            resolved_args.push(
+                resolve_file(work_dir, Path::new(arg))
+                    .map(PathBuf::into_os_string)
+                    .unwrap_or_else(|_| arg.clone()),
+            );
+            expect_seed = false;
+        } else {
+            expect_seed = arg == "--seed";
+            resolved_args.push(arg.clone());
+        }
+    }
+    run_python_tool(
+        work_dir,
+        config_path,
+        &work_dir.join("tools/h5mutate"),
+        &resolved_args,
+    )
+}
+
+fn run_python_tool(
+    work_dir: &Path,
+    config_path: &Path,
+    tool: &Path,
+    args: &[OsString],
+) -> ErResult<i32, CorpusError> {
+    let config = CorpusConfig::load(config_path).er(|| CorpusError::config(config_path))?;
+    let python = config
+        .corpus
+        .python_version
+        .as_deref()
+        .unwrap_or(DEFAULT_PYTHON_VERSION);
+    let numpy = config
+        .corpus
+        .numpy_version
+        .as_deref()
+        .unwrap_or(DEFAULT_NUMPY_VERSION);
+    let pyyaml = config
+        .corpus
+        .pyyaml_version
+        .as_deref()
+        .unwrap_or(DEFAULT_PYYAML_VERSION);
+    let mut cmd = Command::new("uv");
+    cmd.args([
+        "run",
+        "--no-project",
+        "--python",
+        python,
+        "--with",
+        &format!("h5py=={}", config.corpus.h5py_version),
+        "--with",
+        &format!("numpy=={numpy}"),
+        "--with",
+        &format!("pyyaml=={pyyaml}"),
+        "python",
+    ])
+    .arg(tool)
+    .args(args)
+    .env_remove("LD_LIBRARY_PATH");
+    let _ = work_dir;
+    run_passthrough(&mut cmd, &tool.display().to_string())
+}
+
+fn run_status(cmd: &mut Command, label: &str) -> ErResult<(), CorpusError> {
+    let status = cmd
+        .status()
+        .er(|| CorpusError::command_failed(label.to_owned()))?;
+    if !status.success() {
+        return Err(CorpusError::command_failed(format!("{label} exited with {status}")).into());
+    }
+    Ok(())
+}
+
+fn run_passthrough(cmd: &mut Command, label: &str) -> ErResult<i32, CorpusError> {
+    let status = cmd
+        .status()
+        .er(|| CorpusError::command_failed(label.to_owned()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn corpus_stamp_prefix(s: &CorpusSettings) -> String {
     let py = s
         .python_version
         .as_deref()
         .unwrap_or(DEFAULT_PYTHON_VERSION);
     let np = s.numpy_version.as_deref().unwrap_or(DEFAULT_NUMPY_VERSION);
-    let bin = hdf5_bindir.map_or("", |p| p.to_str().unwrap_or(""));
     format!(
-        "commit={}\npy={py}\nh5py={}\nnumpy={np}\nbin={bin}\n",
+        "commit={}\npy={py}\nh5py={}\nnumpy={np}\n",
         s.commit, s.h5py_version
     )
+}
+
+fn corpus_stamp(s: &CorpusSettings, hdf5_bindir: Option<&Path>) -> String {
+    let bin = hdf5_bindir.map_or("", |p| p.to_str().unwrap_or(""));
+    format!("{}bin={bin}\n", corpus_stamp_prefix(s))
 }
 
 fn matching_yaml_files(dir: &Path, query: &str) -> ErResult<Vec<(String, String)>, CorpusError> {

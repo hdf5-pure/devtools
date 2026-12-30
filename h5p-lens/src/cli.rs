@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -61,6 +62,48 @@ pub enum Command {
 
     /// Show matching upstream expectation, case, and libhdf5-evidence records.
     Info { query: String },
+
+    /// Scan a file for HDF5 format markers using upstream `h5markers`.
+    Markers {
+        file: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Run upstream `h5policy` in GNU poke (defaults to `--profile untrusted-strict`).
+    Policy {
+        file: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Inspect a file interactively or in batch mode with upstream `h5explain`.
+    Explain {
+        file: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Run upstream `h5policy-probe` on a file against a libhdf5 build.
+    Libhdf5Probe {
+        file: PathBuf,
+        #[arg(long)]
+        hdf5_bindir: Option<PathBuf>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Run upstream `h5policy-diff` with the pinned Python environment.
+    Diff {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Run upstream `h5mutate` with the pinned Python environment.
+    Mutate {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
 
     #[command(name = "_native-manifest", hide = true)]
     NativeManifest { file: PathBuf },
