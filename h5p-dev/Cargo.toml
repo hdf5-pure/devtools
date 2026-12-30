@@ -1,0 +1,24 @@
+[package]
+name = "h5p-dev"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Developer and CI tooling CLI for hdf5-pure"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+er = "0.14"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = "0.4"
+tempfile = "3"
+toml = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"

@@ -1,0 +1,138 @@
+name: Release h5p-dev
+
+on:
+  push:
+    tags:
+      - 'h5p-dev-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VALE_VERSION: 3.33.1
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform.target }}
+    runs-on: ${{ matrix.platform.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bin: h5p-dev
+            vale_bin: vale
+            vale_asset: vale_3.33.1_Linux_64-bit.tar.gz
+            vale_sha256: 72ea3b5b3fd73a06c036e30327feba0d0f90b76bb0921164be389f3feeea6bf1
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: h5p-dev
+            vale_bin: vale
+            vale_asset: vale_3.33.1_macOS_arm64.tar.gz
+            vale_sha256: 1fb26df729afdce1c932b22bcbaea08bedbec8d81d45dbf7760ffe371f8366c8
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: h5p-dev.exe
+            vale_bin: vale.exe
+            vale_asset: vale_3.33.1_Windows_64-bit.zip
+            vale_sha256: ba70a64e565e384a9dd7a6c9089a0fb1dd0081c5bf312b1dcf9dfaacd63b5c50
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Build release binary
+        working-directory: h5p-dev
+        run: cargo build --locked --release
+
+      - name: Verify no external SSL or HDF5 linkage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ldd h5p-dev/target/release/h5p-dev
+          ! ldd h5p-dev/target/release/h5p-dev | grep -Eqi 'libssl|libcrypto|libhdf5'
+
+      - name: Fetch and verify bundled Vale
+        env:
+          VALE_ASSET: ${{ matrix.platform.vale_asset }}
+          VALE_SHA256: ${{ matrix.platform.vale_sha256 }}
+          VALE_BIN: ${{ matrix.platform.vale_bin }}
+        run: |
+          set -euo pipefail
+          mkdir -p vale-stage
+          curl -fsSL --retry 3 --retry-delay 1 \
+            "https://github.com/errata-ai/vale/releases/download/v${VALE_VERSION}/${VALE_ASSET}" \
+            -o "vale-stage/${VALE_ASSET}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "vale-stage/${VALE_ASSET}" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "vale-stage/${VALE_ASSET}" | awk '{print $1}')"
+          fi
+          if [[ "${actual}" != "${VALE_SHA256}" ]]; then
+            echo "error: SHA-256 mismatch for ${VALE_ASSET}: got ${actual}, expected ${VALE_SHA256}" >&2
+            exit 1
+          fi
+          if [[ "${VALE_ASSET}" == *.zip ]]; then
+            unzip -oq "vale-stage/${VALE_ASSET}" -d vale-stage
+          else
+            tar -xzf "vale-stage/${VALE_ASSET}" -C vale-stage
+          fi
+          chmod +x "vale-stage/${VALE_BIN}"
+          version="$("vale-stage/${VALE_BIN}" --version)"
+          echo "Bundled Vale: ${version}"
+          grep -Fq "${VALE_VERSION}" <<< "${version}"
+
+      - name: Package tarball and checksum
+        env:
+          TARGET: ${{ matrix.platform.target }}
+          BIN: ${{ matrix.platform.bin }}
+          VALE_BIN: ${{ matrix.platform.vale_bin }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage dist
+          cp "h5p-dev/target/release/${BIN}" "stage/${BIN}"
+          cp "vale-stage/${VALE_BIN}" "stage/${VALE_BIN}"
+          cp vale-stage/LICENSE stage/VALE-LICENSE
+          tar -C stage -czf "dist/h5p-dev-${TARGET}.tar.gz" "${BIN}" "${VALE_BIN}" VALE-LICENSE
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "h5p-dev-${TARGET}.tar.gz" > "h5p-dev-${TARGET}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "h5p-dev-${TARGET}.tar.gz" > "h5p-dev-${TARGET}.tar.gz.sha256")
+          fi
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: h5p-dev-${{ matrix.platform.target }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/h5p-dev-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
