@@ -63,118 +63,29 @@ build-h5p-lens:
     ! ldd h5p-lens/target/release/h5p-lens | grep -qi libhdf5
 
 # Tag and push a h5p-dev release (for example: `just release-h5p-dev 0.1.0`).
-release-h5p-dev VERSION: check
-    #!/usr/bin/env bash
-    set -euo pipefail
-    version="{{ VERSION }}"
-    version="${version#v}"
-    version="${version#h5p-dev-v}"
-    tag="h5p-dev-v${version}"
-
-    if [[ -n "$(git status --porcelain)" ]]; then
-        echo "error: working tree is not clean" >&2
-        exit 1
-    fi
-    branch="$(git branch --show-current)"
-    if [[ "$branch" != "master" ]]; then
-        echo "error: release tags must be created from master (currently on $branch)" >&2
-        exit 1
-    fi
-    crate_version="$(awk -F'"' '/^version = / { print $2; exit }' h5p-dev/Cargo.toml)"
-    if [[ "$crate_version" != "$version" ]]; then
-        echo "error: h5p-dev/Cargo.toml has version ${crate_version}, expected ${version}" >&2
-        exit 1
-    fi
-    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-        echo "error: tag ${tag} already exists" >&2
-        exit 1
-    fi
-
-    git tag "$tag"
-    git push origin master
-    git push origin "$tag"
+release-h5p-dev VERSION: (release-crate "h5p-dev" VERSION)
 
 # Tag and push a h5p-lens release (for example: `just release-h5p-lens 0.1.0`).
-release-h5p-lens VERSION: check
-    #!/usr/bin/env bash
-    set -euo pipefail
-    version="{{ VERSION }}"
-    version="${version#v}"
-    version="${version#h5p-lens-v}"
-    tag="h5p-lens-v${version}"
-
-    if [[ -n "$(git status --porcelain)" ]]; then
-        echo "error: working tree is not clean" >&2
-        exit 1
-    fi
-    branch="$(git branch --show-current)"
-    if [[ "$branch" != "master" ]]; then
-        echo "error: release tags must be created from master (currently on $branch)" >&2
-        exit 1
-    fi
-    crate_version="$(awk -F'"' '/^version = / { print $2; exit }' h5p-lens/Cargo.toml)"
-    if [[ "$crate_version" != "$version" ]]; then
-        echo "error: h5p-lens/Cargo.toml has version ${crate_version}, expected ${version}" >&2
-        exit 1
-    fi
-    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-        echo "error: tag ${tag} already exists" >&2
-        exit 1
-    fi
-
-    git tag "$tag"
-    git push origin master
-    git push origin "$tag"
+release-h5p-lens VERSION: (release-crate "h5p-lens" VERSION)
 
 # Tag and push a libhdf5 release (for example: `just release-libhdf5 2.3.1` or `just release-libhdf5 all-2026-12-30`).
 release-libhdf5 SPEC: check
-    #!/usr/bin/env bash
-    set -euo pipefail
-    spec="{{ SPEC }}"
-    spec="${spec#libhdf5-}"
-    tag="libhdf5-${spec}"
-
-    if [[ -n "$(git status --porcelain)" ]]; then
-        echo "error: working tree is not clean" >&2
-        exit 1
-    fi
-    branch="$(git branch --show-current)"
-    if [[ "$branch" != "master" ]]; then
-        echo "error: release tags must be created from master (currently on $branch)" >&2
-        exit 1
-    fi
-    python3 libhdf5/build_hdf5.py --resolve "$spec" >/dev/null
-    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-        echo "error: tag ${tag} already exists" >&2
-        exit 1
-    fi
-
-    git tag "$tag"
-    git push origin master
-    git push origin "$tag"
+    python3 libhdf5/build_hdf5.py --resolve {{ quote(trim_start_match(SPEC, "libhdf5-")) }} >/dev/null
+    {{ quote(just_executable()) }} tag-and-push {{ quote("libhdf5-" + trim_start_match(SPEC, "libhdf5-")) }}
 
 # Tag and push a CI images release (for example: `just release-images 2026-12-30`).
-release-images TAG: check
-    #!/usr/bin/env bash
-    set -euo pipefail
-    image_tag="{{ TAG }}"
-    image_tag="${image_tag#ci-images-}"
-    tag="ci-images-${image_tag}"
+release-images TAG: check (tag-and-push "ci-images-" + trim_start_match(TAG, "ci-images-"))
 
-    if [[ -n "$(git status --porcelain)" ]]; then
-        echo "error: working tree is not clean" >&2
-        exit 1
-    fi
-    branch="$(git branch --show-current)"
-    if [[ "$branch" != "master" ]]; then
-        echo "error: release tags must be created from master (currently on $branch)" >&2
-        exit 1
-    fi
-    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-        echo "error: tag ${tag} already exists" >&2
-        exit 1
-    fi
+[private]
+release-crate CRATE VERSION: check
+    grep -Fxq 'version = "{{ trim_start_match(trim_start_match(VERSION, CRATE + "-v"), "v") }}"' {{ CRATE }}/Cargo.toml || { echo "error: {{ CRATE }}/Cargo.toml version mismatch" >&2; exit 1; }
+    {{ quote(just_executable()) }} tag-and-push {{ quote(CRATE + "-v" + trim_start_match(trim_start_match(VERSION, CRATE + "-v"), "v")) }}
 
-    git tag "$tag"
+[private]
+tag-and-push TAG:
+    test -z "$(git status --porcelain)" || { echo "error: working tree is not clean" >&2; exit 1; }
+    test "$(git branch --show-current)" = "master" || { echo "error: release tags must be created from master" >&2; exit 1; }
+    ! git rev-parse -q --verify "refs/tags/{{ TAG }}" >/dev/null || { echo "error: tag {{ TAG }} already exists" >&2; exit 1; }
+    git tag {{ quote(TAG) }}
     git push origin master
-    git push origin "$tag"
+    git push origin {{ quote(TAG) }}
