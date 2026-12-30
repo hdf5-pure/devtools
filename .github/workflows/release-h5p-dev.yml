@@ -81,7 +81,7 @@ jobs:
             exit 1
           fi
           if [[ "${VALE_ASSET}" == *.zip ]]; then
-            unzip -oq "vale-stage/${VALE_ASSET}" -d vale-stage
+            pwsh -NoProfile -Command 'Expand-Archive -LiteralPath "vale-stage/$env:VALE_ASSET" -DestinationPath "vale-stage" -Force'
           else
             tar -xzf "vale-stage/${VALE_ASSET}" -C vale-stage
           fi
