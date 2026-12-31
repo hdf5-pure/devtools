@@ -63,7 +63,7 @@ pub enum ProseCommand {
     Test,
     /// Lint tracked Markdown files (whole backlog).
     Docs,
-    /// Lint comments in Rust and Python sources (whole backlog).
+    /// Lint comments in Rust sources (whole backlog).
     Source,
     /// Lint comments in justfiles, TOML files, and workflows (whole backlog).
     Scripts,

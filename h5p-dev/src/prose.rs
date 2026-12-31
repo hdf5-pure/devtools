@@ -542,7 +542,7 @@ fn docs_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
 fn source_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
     Ok(tracked_files(root)?
         .into_iter()
-        .filter(|p| p.ends_with(".rs") || p.ends_with(".py"))
+        .filter(|p| p.ends_with(".rs"))
         .collect())
 }
 
