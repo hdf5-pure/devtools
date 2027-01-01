@@ -23,6 +23,8 @@ pub enum Command {
     },
     /// Check the semver delta and compile public re-exports for API-guaranteed crates.
     Semver(SemverArgs),
+    /// Run mutation tests with the pinned cargo-mutants under a memory limit.
+    Mutants(MutantsArgs),
     /// Prepare, check, and publish hdf5-pure releases.
     Release {
         #[command(subcommand)]
@@ -81,6 +83,52 @@ pub enum ProseCommand {
     },
     /// Lint docs, source, scripts, and commits (whole backlog).
     All,
+}
+
+#[derive(Debug, Args)]
+pub struct MutantsArgs {
+    /// Kill the largest process of the run when its process tree exceeds this resident memory
+    /// (for example 8G or 512M), or `off` for no limit. Polled, so a fast spike can overshoot.
+    #[arg(
+        long,
+        global = true,
+        env = "H5P_MUTANTS_MEMORY_MAX",
+        default_value = "8G"
+    )]
+    pub memory_max: String,
+    #[command(subcommand)]
+    pub command: MutantsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MutantsCommand {
+    /// Mutate the lines changed in BASE...HEAD (CI gate).
+    Diff {
+        /// Git revision the change diffs against.
+        #[arg(default_value = "origin/master")]
+        base: String,
+        /// Further arguments for cargo-mutants, after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Mutate `hdf5-pure-space`.
+    Space {
+        /// Further arguments for cargo-mutants, after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Mutate the core edit state-machine modules of `hdf5-pure-engine`.
+    EditCore {
+        /// Further arguments for cargo-mutants, after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Run cargo-mutants with exactly the given arguments.
+    Run {
+        /// Arguments for cargo-mutants.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]

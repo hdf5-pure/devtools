@@ -2,7 +2,7 @@
 name = "h5p-dev"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 publish = false
 license = "MIT OR Apache-2.0"
 description = "Developer and CI tooling CLI for hdf5-pure"
@@ -15,6 +15,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tar = "0.4"
 tempfile = "3"
 toml = { version = "1", features = ["preserve_order"] }
