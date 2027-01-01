@@ -11,6 +11,7 @@ permissions:
 
 env:
   VALE_VERSION: 3.33.1
+  CARGO_MUTANTS_VERSION: 27.1.0
 
 jobs:
   build:
@@ -29,18 +30,28 @@ jobs:
             vale_bin: vale
             vale_asset: vale_3.33.1_Linux_64-bit.tar.gz
             vale_sha256: 72ea3b5b3fd73a06c036e30327feba0d0f90b76bb0921164be389f3feeea6bf1
+            mutants_bin: cargo-mutants
+            mutants_asset: cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+            mutants_sha256: dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
           - os: macos-latest
             target: aarch64-apple-darwin
             bin: h5p-dev
             vale_bin: vale
             vale_asset: vale_3.33.1_macOS_arm64.tar.gz
             vale_sha256: 1fb26df729afdce1c932b22bcbaea08bedbec8d81d45dbf7760ffe371f8366c8
+            mutants_bin: cargo-mutants
+            # Upstream publishes no arm64 macOS build, so this runs under Rosetta.
+            mutants_asset: cargo-mutants-x86_64-apple-darwin.tar.gz
+            mutants_sha256: 7109a9e9673fe0b977f622e6f32383b6d1cbbf3fbb63b7c30db3267462c74670
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: h5p-dev.exe
             vale_bin: vale.exe
             vale_asset: vale_3.33.1_Windows_64-bit.zip
             vale_sha256: ba70a64e565e384a9dd7a6c9089a0fb1dd0081c5bf312b1dcf9dfaacd63b5c50
+            mutants_bin: cargo-mutants.exe
+            mutants_asset: cargo-mutants-x86_64-pc-windows-msvc.zip
+            mutants_sha256: 2a2f00e47d4b458262a41501b0820aa26015fd35779903d2c8b30b2993f36791
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,18 +101,54 @@ jobs:
           echo "Bundled Vale: ${version}"
           grep -Fq "${VALE_VERSION}" <<< "${version}"
 
+      - name: Fetch and verify bundled cargo-mutants
+        env:
+          MUTANTS_ASSET: ${{ matrix.platform.mutants_asset }}
+          MUTANTS_SHA256: ${{ matrix.platform.mutants_sha256 }}
+          MUTANTS_BIN: ${{ matrix.platform.mutants_bin }}
+        run: |
+          set -euo pipefail
+          mkdir -p mutants-stage
+          curl -fsSL --retry 3 --retry-delay 1 \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v${CARGO_MUTANTS_VERSION}/${MUTANTS_ASSET}" \
+            -o "mutants-stage/${MUTANTS_ASSET}"
+          curl -fsSL --retry 3 --retry-delay 1 \
+            "https://raw.githubusercontent.com/sourcefrog/cargo-mutants/v${CARGO_MUTANTS_VERSION}/LICENSE" \
+            -o mutants-stage/LICENSE
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "mutants-stage/${MUTANTS_ASSET}" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "mutants-stage/${MUTANTS_ASSET}" | awk '{print $1}')"
+          fi
+          if [[ "${actual}" != "${MUTANTS_SHA256}" ]]; then
+            echo "error: SHA-256 mismatch for ${MUTANTS_ASSET}: got ${actual}, expected ${MUTANTS_SHA256}" >&2
+            exit 1
+          fi
+          if [[ "${MUTANTS_ASSET}" == *.zip ]]; then
+            pwsh -NoProfile -Command 'Expand-Archive -LiteralPath "mutants-stage/$env:MUTANTS_ASSET" -DestinationPath "mutants-stage" -Force'
+          else
+            tar -xzf "mutants-stage/${MUTANTS_ASSET}" -C mutants-stage
+          fi
+          chmod +x "mutants-stage/${MUTANTS_BIN}"
+          version="$("mutants-stage/${MUTANTS_BIN}" --version)"
+          echo "Bundled cargo-mutants: ${version}"
+          grep -Fq "${CARGO_MUTANTS_VERSION}" <<<"${version}"
+
       - name: Package tarball and checksum
         env:
           TARGET: ${{ matrix.platform.target }}
           BIN: ${{ matrix.platform.bin }}
           VALE_BIN: ${{ matrix.platform.vale_bin }}
+          MUTANTS_BIN: ${{ matrix.platform.mutants_bin }}
         run: |
           set -euo pipefail
           mkdir -p stage dist
           cp "h5p-dev/target/release/${BIN}" "stage/${BIN}"
           cp "vale-stage/${VALE_BIN}" "stage/${VALE_BIN}"
           cp vale-stage/LICENSE stage/VALE-LICENSE
-          tar -C stage -czf "dist/h5p-dev-${TARGET}.tar.gz" "${BIN}" "${VALE_BIN}" VALE-LICENSE
+          cp "mutants-stage/${MUTANTS_BIN}" "stage/${MUTANTS_BIN}"
+          cp mutants-stage/LICENSE stage/CARGO-MUTANTS-LICENSE
+          tar -C stage -czf "dist/h5p-dev-${TARGET}.tar.gz" "${BIN}" "${VALE_BIN}" VALE-LICENSE "${MUTANTS_BIN}" CARGO-MUTANTS-LICENSE
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "h5p-dev-${TARGET}.tar.gz" > "h5p-dev-${TARGET}.tar.gz.sha256")
           else

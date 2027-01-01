@@ -1,5 +1,6 @@
 mod cli;
 mod hdf5;
+mod mutants;
 mod prose;
 mod release;
 mod semver;
@@ -29,6 +30,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Prose { command } => prose::run(command).map_err(|e| e.er_report()),
+        Command::Mutants(args) => mutants::run(args).map_err(|e| e.er_report()),
         Command::Semver(args) => {
             semver::run(args).map_err(|e| e.er_report())?;
             Ok(ExitCode::SUCCESS)
