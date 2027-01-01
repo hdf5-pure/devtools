@@ -30,7 +30,7 @@ export MAMBA_ROOT_PREFIX=/tmp/matio-packages
 mkdir -p /opt/matio-licenses
 while IFS= read -r -d '' licenses; do
     package=${licenses%/info/licenses}
-    cp -r "$licenses" "/opt/matio-licenses/${package##*/}"
+    cp -R "$licenses" "/opt/matio-licenses/${package##*/}"
 done < <(find "$MAMBA_ROOT_PREFIX/pkgs" -type d -path '*/info/licenses' -print0)
 ./micromamba clean --all --yes
 for tool in just nextest; do
