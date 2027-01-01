@@ -1,3 +1,4 @@
+mod cargo_args;
 mod cli;
 mod git;
 mod hdf5;

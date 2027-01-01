@@ -9,6 +9,7 @@ use er::{Er, ErResult};
 use regex::Regex;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+use crate::cargo_args::Selected;
 use crate::cli::{MutantsArgs, MutantsCommand};
 use crate::git;
 use crate::util;
@@ -72,19 +73,21 @@ pub fn run(args: MutantsArgs) -> ErResult<ExitCode, MutantsError> {
                 eprintln!("No diff against {base}; skipping mutation tests.");
                 return Ok(ExitCode::SUCCESS);
             }
-            let mut selection = default_selection(&args, DIFF_PACKAGES, DIFF_FILES, true);
+            let mut selection =
+                default_selection(Selected::in_args(&args), DIFF_PACKAGES, DIFF_FILES, true);
             selection.push("--in-diff".to_owned());
             selection.push(diff.path().display().to_string());
             _diff = Some(diff);
             (selection, args)
         }
         MutantsCommand::Space { args } => (
-            default_selection(&args, &["hdf5-pure-space"], &[], false),
+            default_selection(Selected::in_args(&args), &["hdf5-pure-space"], &[], false),
             args,
         ),
         MutantsCommand::EditCore { args } => {
-            let mut selection = default_selection(&args, &["hdf5-pure-engine"], &[], false);
-            if !selects_features(&args) {
+            let selected = Selected::in_args(&args);
+            let mut selection = default_selection(selected, &["hdf5-pure-engine"], &[], false);
+            if !selected.features {
                 selection.extend(["--features".to_owned(), "fs,deflate".to_owned()]);
             }
             for file in EDIT_CORE_FILES {
@@ -125,52 +128,29 @@ fn git_diff(root: &Path, base: &str) -> ErResult<tempfile::NamedTempFile, Mutant
     Ok(file)
 }
 
-/// The default `-p`, `--all-features` and `-f` selection, each skipped when `args` selects its own.
+/// The default `-p`, `--all-features` and `-f` selection, each skipped when the user selected their own.
 fn default_selection(
-    args: &[String],
+    selected: Selected,
     packages: &[&str],
     files: &[&str],
     all_features: bool,
 ) -> Vec<String> {
     let mut selection = Vec::new();
-    if selects_packages(args) {
+    if selected.packages {
         return selection;
     }
     for package in packages {
         selection.extend(["-p".to_owned(), (*package).to_owned()]);
     }
-    if all_features && !selects_features(args) {
+    if all_features && !selected.features {
         selection.push("--all-features".to_owned());
     }
-    if !selects_files(args) {
+    if !selected.files {
         for file in files {
             selection.extend(["-f".to_owned(), (*file).to_owned()]);
         }
     }
     selection
-}
-
-fn any_arg(args: &[String], flags: &[&str]) -> bool {
-    args.iter().any(|arg| {
-        flags
-            .iter()
-            .any(|flag| arg == flag || arg.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
-    })
-}
-
-fn selects_packages(args: &[String]) -> bool {
-    any_arg(args, &["-p", "--package", "--workspace"])
-}
-
-fn selects_features(args: &[String]) -> bool {
-    any_arg(
-        args,
-        &["--features", "--all-features", "--no-default-features"],
-    )
-}
-
-fn selects_files(args: &[String]) -> bool {
-    any_arg(args, &["-f", "--file"])
 }
 
 /// Parse `8G`, `512M`, `2048K`, a byte count, or `off` (no limit).
@@ -376,35 +356,22 @@ mod tests {
 
     #[test]
     fn selection_defaults_yield_to_explicit_arguments() {
-        let none = strings(&[]);
-        let defaults = default_selection(&none, &["a"], &["x.rs"], true);
+        let select = |args: &[&str]| {
+            Selected::in_args(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+        };
         assert_eq!(
-            defaults,
+            default_selection(select(&[]), &["a"], &["x.rs"], true),
             strings(&["-p", "a", "--all-features", "-f", "x.rs"])
         );
-
-        let own_package = strings(&["--package=b"]);
-        assert!(default_selection(&own_package, &["a"], &["x.rs"], true).is_empty());
-
-        let own_features = strings(&["--features", "f"]);
+        assert!(default_selection(select(&["--package=b"]), &["a"], &["x.rs"], true).is_empty());
         assert_eq!(
-            default_selection(&own_features, &["a"], &[], true),
+            default_selection(select(&["--features", "f"]), &["a"], &[], true),
             strings(&["-p", "a"])
         );
-
-        let own_files = strings(&["-f", "y.rs"]);
         assert_eq!(
-            default_selection(&own_files, &["a"], &["x.rs"], true),
+            default_selection(select(&["-f", "y.rs"]), &["a"], &["x.rs"], true),
             strings(&["-p", "a", "--all-features"])
         );
-    }
-
-    #[test]
-    fn flags_match_exactly_or_with_equals() {
-        assert!(selects_packages(&strings(&["-p", "a"])));
-        assert!(selects_packages(&strings(&["--workspace"])));
-        assert!(!selects_packages(&strings(&["-pa"])));
-        assert!(!selects_features(&strings(&["--features-x"])));
     }
 
     #[test]
