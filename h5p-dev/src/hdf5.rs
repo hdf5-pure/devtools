@@ -11,7 +11,7 @@ use crate::cli::Hdf5Command;
 use crate::util;
 
 const STAMP_FILE: &str = ".devtools-sha256";
-const MANIFEST_REL: &str = "scripts/hdf5-releases.toml";
+const MANIFEST_REL: &str = ".config/hdf5-releases.toml";
 
 const SUPPORTED_TARGETS: &str =
     "x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc";

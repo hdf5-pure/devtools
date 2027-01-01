@@ -126,7 +126,7 @@ pub fn check_all(
 }
 
 fn load_crates(root: &Path) -> ErResult<Vec<CrateProfiles>, SemverError> {
-    let path = root.join("scripts").join("api-profiles.toml");
+    let path = root.join(".config").join("api-profiles.toml");
     let text = fs::read_to_string(&path).er(|| SemverError::io(&path))?;
     let config: ApiProfilesFile = toml::from_str(&text).er(|| SemverError::parse(&path))?;
     Ok(config.crates)
