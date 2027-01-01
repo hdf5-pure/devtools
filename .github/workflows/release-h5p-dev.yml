@@ -153,7 +153,7 @@ jobs:
             fi
           fi
           chmod +x "mutants-stage/${MUTANTS_BIN}"
-          version="$("mutants-stage/${MUTANTS_BIN}" --version)"
+          version="$("mutants-stage/${MUTANTS_BIN}" mutants --version)"
           echo "Bundled cargo-mutants: ${version}"
           grep -Fq "${CARGO_MUTANTS_VERSION}" <<<"${version}"
 

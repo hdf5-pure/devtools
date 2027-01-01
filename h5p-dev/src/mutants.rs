@@ -119,7 +119,10 @@ fn normalize_version(output: &str) -> Option<String> {
 }
 
 fn reported_version(binary: &Path) -> Option<String> {
-    let output = Command::new(binary).arg("--version").output().ok()?;
+    let output = Command::new(binary)
+        .args(["mutants", "--version"])
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
