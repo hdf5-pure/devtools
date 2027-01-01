@@ -26,3 +26,11 @@ just release-h5p-lens 0.1.0
 just release-libhdf5 2.3.1
 just release-images 2026-12-30
 ```
+
+## Repository configuration read by `h5p-dev`
+
+`h5p-dev` reads its data files from the `.config/` directory of the hdf5-pure checkout:
+`hdf5-releases.toml`, `api-profiles.toml`, and `mutants-suites.toml`, which defines the
+packages, features, files, and test arguments of `h5p-dev mutants diff` and
+`h5p-dev mutants suite <name>`. The settings of cargo-mutants itself stay in
+`.cargo/mutants.toml`.

@@ -11,6 +11,7 @@ description = "Developer and CI tooling CLI for hdf5-pure"
 clap = { version = "4", features = ["derive", "env"] }
 er = "0.14"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+glob = "0.3.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

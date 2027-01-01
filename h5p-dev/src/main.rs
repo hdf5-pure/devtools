@@ -6,6 +6,7 @@ mod mutants;
 mod prose;
 mod release;
 mod semver;
+mod suites;
 mod util;
 
 use std::process::ExitCode;
