@@ -35,7 +35,7 @@ pub enum UtilError {
 }
 
 /// Locate the repository root via `git rev-parse --show-toplevel`, falling back to
-/// walking up from the current directory for `scripts/hdf5-releases.toml` or `.vale.ini`.
+/// walking up from the current directory for `.config/hdf5-releases.toml` or `.vale.ini`.
 pub fn repo_root() -> ErResult<PathBuf, UtilError> {
     if let Some(top) = git::toplevel() {
         return Ok(top);
@@ -44,7 +44,7 @@ pub fn repo_root() -> ErResult<PathBuf, UtilError> {
     let cwd = env::current_dir()
         .map_err(|e| UtilError::repo_root(format!("failed to determine current directory: {e}")))?;
     for dir in cwd.ancestors() {
-        if dir.join("scripts").join("hdf5-releases.toml").is_file()
+        if dir.join(".config").join("hdf5-releases.toml").is_file()
             || dir.join(".vale.ini").is_file()
         {
             return Ok(dir.to_path_buf());
