@@ -31,8 +31,9 @@ jobs:
             vale_asset: vale_3.33.1_Linux_64-bit.tar.gz
             vale_sha256: 72ea3b5b3fd73a06c036e30327feba0d0f90b76bb0921164be389f3feeea6bf1
             mutants_bin: cargo-mutants
-            mutants_asset: cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
-            mutants_sha256: dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+            # The upstream binary needs glibc 2.39, newer than this runner's, so build it here.
+            mutants_asset: ''
+            mutants_sha256: ''
           - os: macos-latest
             target: aarch64-apple-darwin
             bin: h5p-dev
@@ -40,7 +41,7 @@ jobs:
             vale_asset: vale_3.33.1_macOS_arm64.tar.gz
             vale_sha256: 1fb26df729afdce1c932b22bcbaea08bedbec8d81d45dbf7760ffe371f8366c8
             mutants_bin: cargo-mutants
-            # Upstream publishes no arm64 build: an empty asset builds it from crates.io.
+            # An empty asset builds it from crates.io, as upstream has no arm64 build.
             mutants_asset: ''
             mutants_sha256: ''
           - os: ubuntu-22.04-arm
