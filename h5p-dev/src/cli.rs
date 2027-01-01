@@ -49,7 +49,7 @@ pub enum Hdf5Command {
         /// Release series such as 1.14, or its exact release version.
         version: String,
     },
-    /// Print every release from scripts/hdf5-releases.toml, oldest first.
+    /// Print every release from .config/hdf5-releases.toml, oldest first.
     List {
         /// Format the release list as a JSON array.
         #[arg(long)]
@@ -111,14 +111,10 @@ pub enum MutantsCommand {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Mutate `hdf5-pure-space`.
-    Space {
-        /// Further arguments for cargo-mutants, after `--`.
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
-    /// Mutate the core edit state-machine modules of `hdf5-pure-engine`.
-    EditCore {
+    /// Run a suite of .config/mutants-suites.toml.
+    Suite {
+        /// Name of the suite.
+        name: String,
         /// Further arguments for cargo-mutants, after `--`.
         #[arg(last = true)]
         args: Vec<String>,

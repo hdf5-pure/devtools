@@ -12,48 +12,11 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use crate::cargo_args::Selected;
 use crate::cli::{MutantsArgs, MutantsCommand};
 use crate::git;
+use crate::suites::Suites;
 use crate::util;
 
 const PINNED_VERSION: &str = "27.1.0";
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
-
-/// Library packages the default `diff` run mutates.
-const DIFF_PACKAGES: &[&str] = &[
-    "hdf5-pure-core",
-    "hdf5-pure-data",
-    "hdf5-pure-engine",
-    "hdf5-pure-filter",
-    "hdf5-pure-format",
-    "hdf5-pure-io",
-    "hdf5-pure-metadata",
-    "hdf5-pure-space",
-];
-
-/// Source globs the default `diff` run mutates.
-const DIFF_FILES: &[&str] = &[
-    "crates/hdf5-pure-core/src/**/*.rs",
-    "crates/hdf5-pure-data/src/**/*.rs",
-    "crates/hdf5-pure-filter/src/**/*.rs",
-    "crates/hdf5-pure-format/src/**/*.rs",
-    "crates/hdf5-pure-io/src/**/*.rs",
-    "crates/hdf5-pure-metadata/src/**/*.rs",
-    "crates/hdf5-pure-space/src/**/*.rs",
-    "crates/hdf5-pure-engine/src/edit.rs",
-    "crates/hdf5-pure-engine/src/edit/**/*.rs",
-];
-
-/// Core edit state-machine modules the `edit-core` run mutates.
-const EDIT_CORE_FILES: &[&str] = &[
-    "crates/hdf5-pure-engine/src/edit/commit/mod.rs",
-    "crates/hdf5-pure-engine/src/edit/commit/publish.rs",
-    "crates/hdf5-pure-engine/src/edit/commit/rollback.rs",
-    "crates/hdf5-pure-engine/src/edit/paged_persistence.rs",
-    "crates/hdf5-pure-engine/src/edit/paged_persistence/layout.rs",
-    "crates/hdf5-pure-engine/src/edit/tail_recycling.rs",
-    "crates/hdf5-pure-engine/src/edit/aggregation.rs",
-    "crates/hdf5-pure-engine/src/edit/allocation.rs",
-    "crates/hdf5-pure-engine/src/edit/reclaim.rs",
-];
 
 #[derive(Clone, Eq, Er, PartialEq)]
 pub enum MutantsError {
@@ -68,35 +31,28 @@ pub fn run(args: MutantsArgs) -> ErResult<ExitCode, MutantsError> {
     let (selection, extra) = match args.command {
         MutantsCommand::Diff { base, args } => {
             let root = util::repo_root().map_err(|_| MutantsError::util())?;
+            let suites = Suites::load(&root).map_err(MutantsError::failed)?;
             let diff = git_diff(&root, &base)?;
             if diff.as_file().metadata().is_ok_and(|m| m.len() == 0) {
                 eprintln!("No diff against {base}; skipping mutation tests.");
                 return Ok(ExitCode::SUCCESS);
             }
-            let mut selection =
-                default_selection(Selected::in_args(&args), DIFF_PACKAGES, DIFF_FILES, true);
+            let mut selection = suites
+                .diff
+                .arguments(&root, Selected::in_args(&args))
+                .map_err(MutantsError::failed)?;
             selection.push("--in-diff".to_owned());
             selection.push(diff.path().display().to_string());
             _diff = Some(diff);
             (selection, args)
         }
-        MutantsCommand::Space { args } => (
-            default_selection(Selected::in_args(&args), &["hdf5-pure-space"], &[], false),
-            args,
-        ),
-        MutantsCommand::EditCore { args } => {
-            let selected = Selected::in_args(&args);
-            let mut selection = default_selection(selected, &["hdf5-pure-engine"], &[], false);
-            if !selected.features {
-                selection.extend(["--features".to_owned(), "fs,deflate".to_owned()]);
-            }
-            for file in EDIT_CORE_FILES {
-                selection.extend(["-f".to_owned(), (*file).to_owned()]);
-            }
-            selection.extend([
-                "--cargo-test-arg=--lib".to_owned(),
-                "--cargo-test-arg=edit::".to_owned(),
-            ]);
+        MutantsCommand::Suite { name, args } => {
+            let root = util::repo_root().map_err(|_| MutantsError::util())?;
+            let suites = Suites::load(&root).map_err(MutantsError::failed)?;
+            let selection = suites
+                .suite(&name)
+                .and_then(|suite| suite.arguments(&root, Selected::in_args(&args)))
+                .map_err(MutantsError::failed)?;
             (selection, args)
         }
         MutantsCommand::Run { args } => (Vec::new(), args),
@@ -126,31 +82,6 @@ fn git_diff(root: &Path, base: &str) -> ErResult<tempfile::NamedTempFile, Mutant
     std::io::Write::write_all(&mut file, diff.as_bytes())
         .map_err(|e| MutantsError::failed(format!("failed to write the diff: {e}")))?;
     Ok(file)
-}
-
-/// The default `-p`, `--all-features` and `-f` selection, each skipped when the user selected their own.
-fn default_selection(
-    selected: Selected,
-    packages: &[&str],
-    files: &[&str],
-    all_features: bool,
-) -> Vec<String> {
-    let mut selection = Vec::new();
-    if selected.packages {
-        return selection;
-    }
-    for package in packages {
-        selection.extend(["-p".to_owned(), (*package).to_owned()]);
-    }
-    if all_features && !selected.features {
-        selection.push("--all-features".to_owned());
-    }
-    if !selected.files {
-        for file in files {
-            selection.extend(["-f".to_owned(), (*file).to_owned()]);
-        }
-    }
-    selection
 }
 
 /// Parse `8G`, `512M`, `2048K`, a byte count, or `off` (no limit).
@@ -339,10 +270,6 @@ fn supervise(mut command: Command, limit: Option<u64>) -> ErResult<ExitCode, Mut
 mod tests {
     use super::*;
 
-    fn strings(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_owned()).collect()
-    }
-
     #[test]
     fn memory_limit_parses_units_and_off() {
         assert_eq!(parse_memory_max("off").ok(), Some(None));
@@ -352,26 +279,6 @@ mod tests {
         assert!(parse_memory_max("8GB").is_err());
         assert!(parse_memory_max("").is_err());
         assert!(parse_memory_max("99999999999T").is_err());
-    }
-
-    #[test]
-    fn selection_defaults_yield_to_explicit_arguments() {
-        let select = |args: &[&str]| {
-            Selected::in_args(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
-        };
-        assert_eq!(
-            default_selection(select(&[]), &["a"], &["x.rs"], true),
-            strings(&["-p", "a", "--all-features", "-f", "x.rs"])
-        );
-        assert!(default_selection(select(&["--package=b"]), &["a"], &["x.rs"], true).is_empty());
-        assert_eq!(
-            default_selection(select(&["--features", "f"]), &["a"], &[], true),
-            strings(&["-p", "a"])
-        );
-        assert_eq!(
-            default_selection(select(&["-f", "y.rs"]), &["a"], &["x.rs"], true),
-            strings(&["-p", "a", "--all-features"])
-        );
     }
 
     #[test]
