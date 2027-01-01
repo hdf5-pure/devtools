@@ -12,6 +12,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::cli::ProseCommand;
+use crate::git;
 use crate::util;
 
 const PINNED_VERSION: &str = "3.33.1";
@@ -426,22 +427,8 @@ fn run_test_rules(engine: &Engine, root: &Path) -> ErResult<i32, ProseError> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn git_stdout(root: &Path, args: &[&str]) -> ErResult<String, ProseError> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|e| ProseError::git_failed(format!("failed to run git: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let detail = if stderr.is_empty() {
-            format!("git {} exited {}", args.join(" "), output.status)
-        } else {
-            stderr
-        };
-        return Err(ProseError::git_failed(detail).into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+fn git_result<T>(result: Result<T, String>) -> ErResult<T, ProseError> {
+    Ok(result.map_err(ProseError::git_failed)?)
 }
 
 fn parse_alerts(
@@ -513,20 +500,9 @@ fn comment_text(source: &str) -> String {
 }
 
 fn tracked_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
-    let listed = git_stdout(
-        root,
-        &[
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?;
-    let mut files: Vec<String> = listed
-        .split('\0')
-        .filter(|p| !p.is_empty() && root.join(p).is_file())
-        .map(ToOwned::to_owned)
+    let mut files: Vec<String> = git_result(git::at(root).working_files())?
+        .into_iter()
+        .filter(|p| root.join(p).is_file())
         .collect();
     files.sort();
     Ok(files)
@@ -585,27 +561,14 @@ fn lint_comments(engine: &Engine, root: &Path, path: &str) -> ErResult<Vec<Alert
 }
 
 fn commits_in(root: &Path, revision_range: &str) -> ErResult<Vec<Commit>, ProseError> {
-    let output = git_stdout(
-        root,
-        &[
-            "log",
-            "--no-merges",
-            "--format=%h%x09%B%x00",
-            revision_range,
-        ],
-    )?;
-    let mut found = Vec::new();
-    for record in output.split('\0') {
-        let trimmed = record.trim_start_matches('\n');
-        if let Some((short_hash, message)) = trimmed.split_once('\t')
-            && !message.starts_with("fixup! ")
-        {
-            found.push(Commit {
-                hash: short_hash.to_owned(),
-                message: message.to_owned(),
-            });
-        }
-    }
+    let found = git_result(git::at(root).commit_messages(revision_range))?
+        .into_iter()
+        .filter(|commit| !commit.message.starts_with("fixup! "))
+        .map(|commit| Commit {
+            hash: commit.hash,
+            message: commit.message,
+        })
+        .collect();
     Ok(drop_superseded_amends(found))
 }
 
@@ -679,39 +642,27 @@ fn count_byte_lines(bytes: &[u8]) -> usize {
 }
 
 fn untracked_added(root: &Path) -> ErResult<HashMap<String, HashSet<usize>>, ProseError> {
-    let listed = git_stdout(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut added = HashMap::new();
-    for path in listed.split('\0') {
-        if path.is_empty() {
-            continue;
-        }
-        let full = root.join(path);
+    for path in git_result(git::at(root).untracked_files())? {
+        let full = root.join(&path);
         if !full.is_file() {
             continue;
         }
         let bytes = fs::read(&full).er(|| ProseError::io(&full))?;
         let count = count_byte_lines(&bytes);
         if count > 0 {
-            added.insert(path.to_owned(), (1..=count).collect());
+            added.insert(path, (1..=count).collect());
         }
     }
     Ok(added)
 }
 
 fn merge_base_with_head(root: &Path, base: &str) -> ErResult<String, ProseError> {
-    let status = Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", base])
-        .current_dir(root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| ProseError::git_failed(format!("failed to run git: {e}")))?;
-    if !status.success() {
+    let repo = git::at(root);
+    if !git_result(repo.is_commit(base))? {
         return Err(ProseError::base_ref_not_found(base).into());
     }
-    Ok(git_stdout(root, &["merge-base", base, "HEAD"])?
-        .trim()
-        .to_owned())
+    git_result(repo.merge_base_with_head(base))
 }
 
 fn changelog_summary_lines(text: &str) -> HashSet<usize> {
@@ -759,9 +710,7 @@ fn added_since(
     root: &Path,
     merge_base: &str,
 ) -> ErResult<HashMap<String, HashSet<usize>>, ProseError> {
-    let mut args = util::REPRODUCIBLE_DIFF.to_vec();
-    args.extend(["-U0", "--diff-filter=AMR", merge_base]);
-    let diff = git_stdout(root, &args)?;
+    let diff = git_result(git::at(root).added_lines_since(merge_base))?;
     let mut added = added_lines(&diff);
     added.extend(untracked_added(root)?);
 
@@ -864,7 +813,7 @@ fn print_detail(engine: &Engine, root: &Path, run: &AddedRun) -> ErResult<(), Pr
         .map(|(name, _)| name.as_str())
         .collect();
 
-    let merge_base_line = git_stdout(root, &["log", "-1", "--format=%h %s", &run.merge_base])?;
+    let merge_base_line = git_result(git::at(root).hash_and_subject(&run.merge_base))?;
     print_group(
         "vale: range",
         &[

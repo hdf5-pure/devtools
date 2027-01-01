@@ -10,6 +10,7 @@ use regex::Regex;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::cli::{MutantsArgs, MutantsCommand};
+use crate::git;
 use crate::util;
 
 const PINNED_VERSION: &str = "27.1.0";
@@ -114,21 +115,12 @@ fn finish(
 
 /// Write the diff of `base...HEAD` to a temporary file that `--in-diff` reads.
 fn git_diff(root: &Path, base: &str) -> ErResult<tempfile::NamedTempFile, MutantsError> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args(["diff", &format!("{base}...HEAD")])
-        .output()
-        .map_err(|e| MutantsError::failed(format!("failed to run git: {e}")))?;
-    if !output.status.success() {
-        return Err(MutantsError::failed(format!(
-            "git diff {base}...HEAD failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-        .into());
-    }
+    let diff = git::at(root)
+        .diff_from_base(base)
+        .map_err(MutantsError::failed)?;
     let mut file = tempfile::NamedTempFile::new()
         .map_err(|e| MutantsError::failed(format!("failed to create a temporary file: {e}")))?;
-    std::io::Write::write_all(&mut file, &output.stdout)
+    std::io::Write::write_all(&mut file, diff.as_bytes())
         .map_err(|e| MutantsError::failed(format!("failed to write the diff: {e}")))?;
     Ok(file)
 }

@@ -13,7 +13,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::cli::ReleaseCommand;
-use crate::{semver, util};
+use crate::{git, semver, util};
 
 const CRATE: &str = "hdf5-pure";
 const RELEASE_FILES: &[&str] = &[
@@ -274,6 +274,10 @@ fn cmd_output(program: &str, args: &[&str]) -> ErResult<String, ReleaseError> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn git_result<T>(result: Result<T, String>) -> ErResult<T, ReleaseError> {
+    Ok(result.map_err(ReleaseError::command_failed)?)
+}
+
 fn manifest() -> ErResult<WorkspacePackage, ReleaseError> {
     let path = Path::new("Cargo.toml");
     let text = fs::read_to_string(path).er(|| ReleaseError::io(path))?;
@@ -282,9 +286,8 @@ fn manifest() -> ErResult<WorkspacePackage, ReleaseError> {
 }
 
 fn tagged_versions() -> ErResult<Vec<Version>, ReleaseError> {
-    let out = cmd_output("git", &["tag", "--list", "v*"])?;
     let mut versions = Vec::new();
-    for tag in out.split_whitespace() {
+    for tag in git_result(git::here().tags_matching("v*"))? {
         if let Some(rest) = tag.strip_prefix('v')
             && let Ok(ver) = rest.parse::<Version>()
         {
@@ -337,25 +340,13 @@ fn published_packages() -> ErResult<Vec<MetadataPackage>, ReleaseError> {
 }
 
 fn changed_files() -> ErResult<BTreeSet<String>, ReleaseError> {
-    let out = Command::new("git")
-        .args(["status", "--porcelain", "-z", "--untracked-files=no"])
-        .output()
-        .map_err(|e| ReleaseError::command_failed(format!("git status: {e}")))?;
-    if !out.status.success() {
-        return Err(ReleaseError::command_failed("git status failed").into());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut files = BTreeSet::new();
-    for entry in text.split('\0') {
-        if entry.len() > 3 {
-            files.insert(entry[3..].to_owned());
-        }
-    }
-    Ok(files)
+    Ok(git_result(git::here().modified_files())?
+        .into_iter()
+        .collect())
 }
 
 fn worktree_clean() -> ErResult<bool, ReleaseError> {
-    Ok(cmd_output("git", &["status", "--porcelain", "--untracked-files=no"])?.is_empty())
+    git_result(git::here().is_clean())
 }
 
 fn set_version(
@@ -694,25 +685,16 @@ fn release_notes(version: Version) -> ErResult<String, ReleaseError> {
 }
 
 fn changelog_diff(base: &str) -> ErResult<String, ReleaseError> {
-    let verify = Command::new("git")
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{base}^{{commit}}"),
-        ])
-        .output()
-        .map_err(|e| ReleaseError::command_failed(format!("git rev-parse: {e}")))?;
-    if !verify.status.success() {
+    let repo = git::here();
+    if !git_result(repo.is_commit(base))? {
         return Err(ReleaseError::invalid(format!(
             "no such commit: '{base}' (a shallow clone has no remote branches)"
         ))
         .into());
     }
-    let range = format!("{base}...HEAD");
-    let mut args = util::REPRODUCIBLE_DIFF.to_vec();
-    args.extend([range.as_str(), "--", "CHANGELOG.md"]);
-    cmd_output("git", &args)
+    Ok(git_result(repo.path_diff_from_base(base, "CHANGELOG.md"))?
+        .trim()
+        .to_owned())
 }
 
 fn is_release_subject(subject: &str, tag: &str) -> bool {
@@ -738,13 +720,13 @@ fn cmd_prepare(
     let tag = format!("v{version}");
     let branch = format!("release-{tag}");
 
-    if cmd_output("git", &["rev-parse", "--abbrev-ref", "HEAD"])? != "master" {
+    if git_result(git::here().current_branch())? != "master" {
         return Err(ReleaseError::invalid("not on master; prepare a release from master").into());
     }
     if !worktree_clean()? {
         return Err(ReleaseError::invalid("working tree is dirty; commit or stash first").into());
     }
-    run_cmd("git", &["fetch", "-q", "--tags"], None)?;
+    git_result(git::here().fetch_tags())?;
 
     let tags = tagged_versions()?;
     let previous = tags.iter().copied().max();
@@ -778,10 +760,10 @@ fn cmd_prepare(
         ))
         .into());
     }
-    if !cmd_output("git", &["tag", "--list", &tag])?.is_empty() {
+    if git_result(git::here().tag_exists(&tag))? {
         return Err(ReleaseError::invalid(format!("tag {tag} already exists")).into());
     }
-    if !cmd_output("git", &["branch", "--list", &branch])?.is_empty() {
+    if git_result(git::here().branch_exists(&branch))? {
         return Err(ReleaseError::invalid(format!(
             "branch {branch} already exists; delete it or finish that release first"
         ))
@@ -905,7 +887,7 @@ fn cmd_prepare(
     note(&format!(
         "Prepared {tag} in the working tree. Next: `just release::pr {version}`"
     ));
-    run_cmd("git", &["status", "--short"], None)
+    git_result(git::here().print_status())
 }
 
 fn cmd_release_type(base: &str, for_semver_checks: bool) -> ErResult<(), ReleaseError> {
@@ -929,7 +911,7 @@ fn cmd_check_api(
 ) -> ErResult<(), ReleaseError> {
     let diff = changelog_diff(base)?;
     let version = parse_version(&manifest()?.version)?;
-    let base_cargo_text = cmd_output("git", &["show", &format!("{base}:Cargo.toml")])?;
+    let base_cargo_text = git_result(git::here().file_at(base, "Cargo.toml"))?;
     let base_manifest: WorkspaceManifest = toml::from_str(&base_cargo_text)
         .map_err(|e| ReleaseError::invalid(format!("invalid {base}:Cargo.toml: {e}")))?;
     let base_version = parse_version(&base_manifest.workspace.package.version)?;
@@ -960,7 +942,7 @@ fn cmd_pr(version: Version) -> ErResult<(), ReleaseError> {
     let tag = format!("v{version}");
     let branch = format!("release-{tag}");
 
-    if cmd_output("git", &["rev-parse", "--abbrev-ref", "HEAD"])? != "master" {
+    if git_result(git::here().current_branch())? != "master" {
         return Err(ReleaseError::invalid("not on master; run this where `prepare` ran").into());
     }
     let current = manifest()?.version;
@@ -991,7 +973,7 @@ fn cmd_pr(version: Version) -> ErResult<(), ReleaseError> {
         ))
         .into());
     }
-    if !cmd_output("git", &["branch", "--list", &branch])?.is_empty() {
+    if git_result(git::here().branch_exists(&branch))? {
         return Err(ReleaseError::invalid(format!(
             "branch {branch} already exists; delete it or finish that release first"
         ))
@@ -999,14 +981,12 @@ fn cmd_pr(version: Version) -> ErResult<(), ReleaseError> {
     }
 
     note(&format!("Committing on {branch}"));
-    run_cmd("git", &["checkout", "-q", "-b", &branch], None)?;
-    let mut add_args = vec!["add"];
-    let changed_vec: Vec<&str> = changed.iter().map(String::as_str).collect();
-    add_args.extend(changed_vec);
-    run_cmd("git", &add_args, None)?;
+    git_result(git::here().create_branch(&branch))?;
+    let changed_paths: Vec<&str> = changed.iter().map(String::as_str).collect();
+    git_result(git::here().stage(&changed_paths))?;
     let commit_msg = format!("Release {tag}");
-    run_cmd("git", &["commit", "-q", "-m", &commit_msg], None)?;
-    run_cmd("git", &["show", "--stat", "--oneline", "HEAD"], None)?;
+    git_result(git::here().commit(&commit_msg))?;
+    git_result(git::here().print_head_summary())?;
 
     print!("Push {branch} and open the pull request? [y/N] ");
     io::stdout()
@@ -1021,7 +1001,7 @@ fn cmd_pr(version: Version) -> ErResult<(), ReleaseError> {
         return Ok(());
     }
 
-    run_cmd("git", &["push", "-q", "-u", "origin", &branch], None)?;
+    git_result(git::here().push_new_branch(&branch))?;
     run_cmd(
         "gh",
         &[
@@ -1054,7 +1034,7 @@ fn cmd_publish(
     };
     let version_str = version.to_string();
     let tag = format!("v{version}");
-    let sha = cmd_output("git", &["rev-parse", "HEAD"])?;
+    let sha = git_result(git::here().head())?;
 
     if current != version_str {
         return Err(ReleaseError::invalid(format!(
@@ -1065,19 +1045,11 @@ fn cmd_publish(
     if !worktree_clean()? {
         return Err(ReleaseError::invalid("working tree is dirty").into());
     }
-    run_cmd(
-        "git",
-        &["fetch", "-q", "origin", "master", "refs/tags/*:refs/tags/*"],
-        None,
-    )?;
-    let ancestor = Command::new("git")
-        .args(["merge-base", "--is-ancestor", &sha, "origin/master"])
-        .status()
-        .map_err(|e| ReleaseError::command_failed(format!("git merge-base: {e}")))?;
-    if !ancestor.success() {
+    git_result(git::here().fetch_master_and_tags())?;
+    if !git_result(git::here().is_ancestor(&sha, "origin/master"))? {
         return Err(ReleaseError::invalid("HEAD is not on origin/master").into());
     }
-    let subject = cmd_output("git", &["log", "-1", "--format=%s"])?;
+    let subject = git_result(git::here().head_subject())?;
     if !is_release_subject(&subject, &tag) {
         return Err(ReleaseError::invalid(format!("HEAD is not the Release {tag} commit")).into());
     }
@@ -1150,9 +1122,7 @@ fn cmd_publish(
         }
     }
 
-    let remote_ref = format!("refs/tags/{tag}^{{}}");
-    let existing = cmd_output("git", &["ls-remote", "--tags", "origin", &remote_ref])?;
-    if let Some(remote_sha) = existing.split_whitespace().next() {
+    if let Some(remote_sha) = git_result(git::here().remote_tag_target(&tag))? {
         if remote_sha != sha {
             return Err(ReleaseError::invalid(format!(
                 "{tag} already exists at {remote_sha}, not at {sha}"
@@ -1161,8 +1131,8 @@ fn cmd_publish(
         }
         note(&format!("{tag} already exists"));
     } else {
-        if !cmd_output("git", &["tag", "--list", &tag])?.is_empty() {
-            let local_target = cmd_output("git", &["rev-parse", &remote_ref])?;
+        if git_result(git::here().tag_exists(&tag))? {
+            let local_target = git_result(git::here().local_tag_target(&tag))?;
             if local_target != sha {
                 return Err(ReleaseError::invalid(format!(
                     "local {tag} exists at {local_target}, not at {sha}"
@@ -1172,9 +1142,9 @@ fn cmd_publish(
         } else {
             note(&format!("Tagging {tag}"));
             let msg = format!("Release {tag}");
-            run_cmd("git", &["tag", "-a", &tag, "-m", &msg], None)?;
+            git_result(git::here().create_annotated_tag(&tag, &msg))?;
         }
-        run_cmd("git", &["push", "-q", "origin", &tag], None)?;
+        git_result(git::here().push_tag(&tag))?;
     }
 
     let gh_view = Command::new("gh")

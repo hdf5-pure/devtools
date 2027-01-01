@@ -6,27 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::git;
 use er::{Er, ErContextExt as _, ErResult};
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
-
-pub const REPRODUCIBLE_DIFF: &[&str] = &[
-    "-c",
-    "core.attributesFile=",
-    "-c",
-    "core.quotePath=false",
-    "diff",
-    "--diff-algorithm=myers",
-    "--indent-heuristic",
-    "--inter-hunk-context=0",
-    "--find-renames",
-    "-l0",
-    "--no-color",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-];
 
 #[derive(Clone, Eq, Er, PartialEq)]
 pub enum UtilError {
@@ -54,15 +37,8 @@ pub enum UtilError {
 /// Locate the repository root via `git rev-parse --show-toplevel`, falling back to
 /// walking up from the current directory for `scripts/hdf5-releases.toml` or `.vale.ini`.
 pub fn repo_root() -> ErResult<PathBuf, UtilError> {
-    if let Ok(output) = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        && output.status.success()
-    {
-        let top = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !top.is_empty() {
-            return Ok(PathBuf::from(top));
-        }
+    if let Some(top) = git::toplevel() {
+        return Ok(top);
     }
 
     let cwd = env::current_dir()

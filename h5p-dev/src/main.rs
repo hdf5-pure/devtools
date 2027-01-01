@@ -1,4 +1,5 @@
 mod cli;
+mod git;
 mod hdf5;
 mod mutants;
 mod prose;
