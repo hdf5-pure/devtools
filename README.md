@@ -7,9 +7,9 @@ Tools, prebuilt artifacts, CI images, and composite actions for
 
 | Directory | Tag pattern | Output |
 | --- | --- | --- |
-| [`h5p-dev/`](h5p-dev/) | `h5p-dev-v*` | `h5p-dev` pure-Rust CLI (`hdf5`, `prose`, `mutants`, `semver`, `release`) bundled with pinned `vale` and `cargo-mutants` for Linux, macOS, and Windows |
+| [`h5p-dev/`](h5p-dev/) | `h5p-dev-v*` | `h5p-dev` pure-Rust CLI (`hdf5`, `prose`, `mutants`, `semver`, `release`) bundled with pinned `vale` and `cargo-mutants` for Linux (x86_64, arm64), macOS (Intel, Apple silicon), and Windows |
 | [`h5p-lens/`](h5p-lens/) | `h5p-lens-v*` | `h5p-lens` Linux `x86_64` binary with statically linked `libhdf5` |
-| [`libhdf5/`](libhdf5/) | `libhdf5-*` | Relocatable `libhdf5` tarballs for Linux, macOS, and Windows |
+| [`libhdf5/`](libhdf5/) | `libhdf5-*` | Relocatable `libhdf5` tarballs for Linux (x86_64, arm64), macOS (Intel, Apple silicon), and Windows |
 | [`docker/`](docker/) | `ci-images-*` | GHCR CI images (`cross-i686`, `cross-s390x`, `matio`, `miri`) |
 | [`actions/`](actions/) | — | Reusable GitHub Actions (`install-tools`, `setup-mold`, `upload-codecov`) |
 
