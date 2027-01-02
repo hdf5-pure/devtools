@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use er::{Er, ErContextExt as _, ErResult};
+use er::{Er, ErContextExt as _, ErResult, ErTree, er_all, er_bail};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -23,16 +23,6 @@ const RELEASE_FILES: &[&str] = &[
     "CHANGELOG.md",
 ];
 const BREAKING_MARKER: &str = "**Breaking:**";
-
-#[derive(Clone, Eq, Er, PartialEq)]
-pub enum ReleaseError {
-    Invalid { detail: String },
-    Io { path: PathBuf },
-    Parse { path: PathBuf },
-    CommandFailed { command: String },
-    Semver,
-    Util,
-}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct Version {
@@ -98,40 +88,31 @@ impl fmt::Display for Version {
     }
 }
 
+#[derive(Er)]
+pub struct VersionError {
+    pub text: String,
+    #[er(default = "X.Y.Z or X.Y.Z-rc.N")]
+    pub expected: &'static str,
+}
+
 impl FromStr for Version {
-    type Err = String;
+    type Err = ErTree<VersionError>;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         static RE: OnceLock<Regex> = OnceLock::new();
         let re = RE.get_or_init(|| {
             Regex::new(r"^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$").expect("valid regex")
         });
-        let Some(caps) = re.captures(text) else {
-            return Err(format!(
-                "version must be X.Y.Z or X.Y.Z-rc.N (got '{text}')"
-            ));
-        };
-        let major = caps[1]
-            .parse()
-            .map_err(|_| format!("invalid version '{text}'"))?;
-        let minor = caps[2]
-            .parse()
-            .map_err(|_| format!("invalid version '{text}'"))?;
-        let patch = caps[3]
-            .parse()
-            .map_err(|_| format!("invalid version '{text}'"))?;
+        let caps = re.captures(text).er(text)?;
         let rc = match caps.get(4) {
-            Some(m) => Some(
-                m.as_str()
-                    .parse()
-                    .map_err(|_| format!("invalid version '{text}'"))?,
-            ),
+            Some(m) => Some(m.as_str().parse().er(text)?),
             None => None,
         };
+
         Ok(Self {
-            major,
-            minor,
-            patch,
+            major: caps[1].parse().er(text)?,
+            minor: caps[2].parse().er(text)?,
+            patch: caps[3].parse().er(text)?,
             rc,
         })
     }
@@ -173,9 +154,19 @@ struct MetadataDependency {
     kind: Option<String>,
 }
 
+#[derive(Er)]
+pub struct EnterRootError {
+    pub root: PathBuf,
+}
+
+#[derive(Er)]
+pub struct ReleaseError;
+
 pub fn run(command: ReleaseCommand) -> ErResult<(), ReleaseError> {
-    let root = util::repo_root().er(ReleaseError::util)?;
-    env::set_current_dir(&root).er(|| ReleaseError::io(&root))?;
+    let root = util::repo_root().er(())?;
+    env::set_current_dir(&root)
+        .er::<EnterRootError>(&root)
+        .er(())?;
 
     match command {
         ReleaseCommand::Prepare {
@@ -184,7 +175,7 @@ pub fn run(command: ReleaseCommand) -> ErResult<(), ReleaseError> {
             summary_file,
             skip_api_delta,
         } => {
-            let version = parse_version(&version)?;
+            let version = version.parse().er(())?;
             cmd_prepare(
                 &root,
                 version,
@@ -192,37 +183,32 @@ pub fn run(command: ReleaseCommand) -> ErResult<(), ReleaseError> {
                 summary_file.as_deref(),
                 skip_api_delta,
             )
+            .er(())
         }
         ReleaseCommand::ReleaseType {
             base,
             for_semver_checks,
-        } => cmd_release_type(&base, for_semver_checks),
+        } => cmd_release_type(&base, for_semver_checks).er(()),
         ReleaseCommand::CheckApi {
             base,
             package,
             profile,
-        } => cmd_check_api(&root, &base, package.as_deref(), profile.as_deref()),
+        } => cmd_check_api(&root, &base, package.as_deref(), profile.as_deref()).er(()),
         ReleaseCommand::Pr { version } => {
-            let version = parse_version(&version)?;
-            cmd_pr(version)
+            let version = version.parse().er(())?;
+            cmd_pr(version).er(())
         }
         ReleaseCommand::Publish {
             version,
             skip_api_delta,
             dry_run,
         } => {
-            let version = match version {
-                Some(v) => Some(parse_version(&v)?),
-                None => None,
-            };
-            cmd_publish(&root, version, skip_api_delta, dry_run)
+            let manifest = manifest().er(())?;
+            let version = version.as_deref().unwrap_or(&manifest.version);
+            let version = version.parse().er(())?;
+            cmd_publish(&root, &manifest, version, skip_api_delta, dry_run).er(())
         }
     }
-}
-
-fn parse_version(text: &str) -> ErResult<Version, ReleaseError> {
-    text.parse::<Version>()
-        .map_err(|detail| ReleaseError::invalid(detail).into())
 }
 
 fn note(message: &str) {
@@ -233,77 +219,92 @@ fn warn(message: &str) {
     eprintln!("\x1b[33m!\x1b[0m {message}");
 }
 
-fn run_cmd(program: &str, args: &[&str], stdin_data: Option<&str>) -> ErResult<(), ReleaseError> {
+#[derive(Er)]
+pub struct RunCmdError {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+fn run_cmd(program: &str, args: &[&str], stdin_data: Option<&str>) -> ErResult<(), RunCmdError> {
+    let e = |_| (program, util::owned_args(args));
+
     let mut cmd = Command::new(program);
     cmd.args(args);
-    let label = format!("{program} {}", args.join(" "));
 
-    let status = if let Some(input) = stdin_data {
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|e| ReleaseError::command_failed(format!("{label}: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(input.as_bytes())
-                .map_err(|e| ReleaseError::command_failed(format!("{label} stdin: {e}")))?;
-        }
-        child
-            .wait()
-            .map_err(|e| ReleaseError::command_failed(format!("{label}: {e}")))?
-    } else {
-        cmd.status()
-            .map_err(|e| ReleaseError::command_failed(format!("{label}: {e}")))?
+    let Some(input) = stdin_data else {
+        let status = cmd.status().er(e)?;
+        return util::check_status(status).er(e);
     };
 
-    if !status.success() {
-        return Err(ReleaseError::command_failed(format!("{label} failed")).into());
-    }
+    let mut child = cmd.stdin(Stdio::piped()).spawn().er(e)?;
+    let written = util::write_stdin(child.stdin.take(), input);
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => er_bail!(e, [error, written]),
+    };
+
+    er_all!(e, [util::check_status(status), written])?;
+
     Ok(())
 }
 
-fn cmd_output(program: &str, args: &[&str]) -> ErResult<String, ReleaseError> {
-    let label = format!("{program} {}", args.join(" "));
-    let out = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| ReleaseError::command_failed(format!("{label}: {e}")))?;
-    if !out.status.success() {
-        return Err(ReleaseError::command_failed(format!("{label} failed")).into());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+#[derive(Er)]
+pub struct ReadFileError {
+    pub path: PathBuf,
 }
 
-fn git_result<T>(result: Result<T, String>) -> ErResult<T, ReleaseError> {
-    Ok(result.map_err(ReleaseError::command_failed)?)
+fn read_file(path: &Path) -> ErResult<String, ReadFileError> {
+    fs::read_to_string(path).er(path)
 }
 
-fn manifest() -> ErResult<WorkspacePackage, ReleaseError> {
-    let path = Path::new("Cargo.toml");
-    let text = fs::read_to_string(path).er(|| ReleaseError::io(path))?;
-    let parsed: WorkspaceManifest = toml::from_str(&text).er(|| ReleaseError::parse(path))?;
+#[derive(Er)]
+pub struct WriteFileError {
+    pub path: PathBuf,
+}
+
+fn write_file(path: &Path, text: &str) -> ErResult<(), WriteFileError> {
+    fs::write(path, text).er(path)
+}
+
+#[derive(Er)]
+pub struct ManifestError;
+
+fn manifest() -> ErResult<WorkspacePackage, ManifestError> {
+    let text = read_file(Path::new("Cargo.toml")).er(())?;
+    let parsed: WorkspaceManifest = toml::from_str(&text).er(())?;
     Ok(parsed.workspace.package)
 }
 
-fn tagged_versions() -> ErResult<Vec<Version>, ReleaseError> {
+#[derive(Er)]
+pub struct TaggedVersionsError;
+
+fn tagged_versions() -> ErResult<Vec<Version>, TaggedVersionsError> {
     let mut versions = Vec::new();
-    for tag in git_result(git::here().tags_matching("v*"))? {
+    for tag in git::here().tags_matching("v*").er(())? {
         if let Some(rest) = tag.strip_prefix('v')
             && let Ok(ver) = rest.parse::<Version>()
         {
             versions.push(ver);
         }
     }
+
     Ok(versions)
 }
 
-fn published_packages() -> ErResult<Vec<MetadataPackage>, ReleaseError> {
-    let raw = cmd_output(
-        "cargo",
-        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-    )?;
-    let metadata: CargoMetadata = serde_json::from_str(&raw)
-        .map_err(|e| ReleaseError::invalid(format!("invalid cargo metadata JSON: {e}")))?;
+#[derive(Er)]
+pub struct PublishedPackagesError {
+    pub msg: &'static str,
+    #[er(default)]
+    pub packages: Vec<String>,
+}
+
+fn published_packages() -> ErResult<Vec<MetadataPackage>, PublishedPackagesError> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+        .output()
+        .er("run cargo metadata")?;
+    util::check_output(&output).er("cargo metadata failed")?;
+    let metadata: CargoMetadata = util::parse_json(&output).er("invalid cargo metadata JSON")?;
 
     let mut pending: BTreeMap<String, MetadataPackage> = metadata
         .packages
@@ -324,11 +325,8 @@ fn published_packages() -> ErResult<Vec<MetadataPackage>, ReleaseError> {
             .map(|pkg| pkg.name.clone())
             .collect();
         if ready.is_empty() {
-            let names = pending.keys().cloned().collect::<Vec<_>>().join(", ");
-            return Err(ReleaseError::invalid(format!(
-                "the published packages depend on each other in a cycle: {names}"
-            ))
-            .into());
+            let names: Vec<String> = pending.into_keys().collect();
+            er_bail!(("dependency cycle", names));
         }
         for name in ready {
             if let Some(pkg) = pending.remove(&name) {
@@ -336,29 +334,55 @@ fn published_packages() -> ErResult<Vec<MetadataPackage>, ReleaseError> {
             }
         }
     }
+
     Ok(ordered)
 }
 
-fn changed_files() -> ErResult<BTreeSet<String>, ReleaseError> {
-    Ok(git_result(git::here().modified_files())?
-        .into_iter()
-        .collect())
+#[derive(Er)]
+pub struct ChangedFilesError {
+    pub msg: &'static str,
+    #[er(default)]
+    pub files: Vec<String>,
 }
 
-fn worktree_clean() -> ErResult<bool, ReleaseError> {
-    git_result(git::here().is_clean())
+fn changed_release_files() -> ErResult<BTreeSet<String>, ChangedFilesError> {
+    let changed: BTreeSet<String> = git::here()
+        .modified_files()
+        .er("list changed files")?
+        .into_iter()
+        .collect();
+    if changed.is_empty() {
+        er_bail!("nothing to commit");
+    }
+
+    let unexpected: Vec<String> = changed
+        .iter()
+        .filter(|f| !RELEASE_FILES.contains(&f.as_str()))
+        .cloned()
+        .collect();
+    if !unexpected.is_empty() {
+        er_bail!(("changes outside the release", unexpected));
+    }
+
+    Ok(changed)
+}
+
+#[derive(Er)]
+pub struct SetVersionError {
+    pub package: String,
+    #[er(default = "no version line")]
+    pub msg: &'static str,
 }
 
 fn set_version(
     manifest_text: &str,
     version: &str,
     package: &str,
-) -> ErResult<String, ReleaseError> {
+) -> ErResult<String, SetVersionError> {
     let needle = format!("name = \"{package}\"");
     let mut out = String::with_capacity(manifest_text.len());
     let mut seen_name = false;
     let mut replaced = false;
-
     for line in manifest_text.split_inclusive('\n') {
         if !replaced && line.starts_with(&needle) {
             seen_name = true;
@@ -372,8 +396,9 @@ fn set_version(
     }
 
     if !replaced {
-        return Err(ReleaseError::invalid(format!("no version line for {package}")).into());
+        er_bail!(package);
     }
+
     Ok(out)
 }
 
@@ -381,21 +406,43 @@ fn set_lock_versions(
     lock_text: &str,
     version: &str,
     packages: &[String],
-) -> ErResult<String, ReleaseError> {
+) -> ErResult<String, SetVersionError> {
     let mut text = lock_text.to_owned();
     for package in packages {
         if text.contains(&format!("name = \"{package}\"\n")) {
             text = set_version(&text, version, package)?;
         }
     }
+
     Ok(text)
+}
+
+#[derive(Er)]
+pub struct UpdateLockfileError {
+    pub path: PathBuf,
+    pub msg: &'static str,
+}
+
+fn update_lockfile(
+    path: &Path,
+    version: &str,
+    packages: &[String],
+) -> ErResult<(), UpdateLockfileError> {
+    let text = fs::read_to_string(path).er((path, "read"))?;
+    let updated = set_lock_versions(&text, version, packages).er((path, "set versions"))?;
+    fs::write(path, updated).er((path, "write"))
+}
+
+#[derive(Er)]
+pub struct SetWorkspaceVersionError {
+    pub msg: &'static str,
 }
 
 fn set_workspace_version(
     manifest_text: &str,
     version: &str,
     packages: &[String],
-) -> ErResult<String, ReleaseError> {
+) -> ErResult<String, SetWorkspaceVersionError> {
     static DEP_VER_RE: OnceLock<Regex> = OnceLock::new();
     let dep_ver_re =
         DEP_VER_RE.get_or_init(|| Regex::new(r#"version = "=[^"]+""#).expect("valid regex"));
@@ -403,7 +450,6 @@ fn set_workspace_version(
     let mut out = String::with_capacity(manifest_text.len());
     let mut section = String::new();
     let mut found = false;
-
     for line in manifest_text.split_inclusive('\n') {
         if line.starts_with('[') {
             section = line.trim().to_owned();
@@ -424,8 +470,9 @@ fn set_workspace_version(
     }
 
     if !found {
-        return Err(ReleaseError::invalid("no version line in [workspace.package]").into());
+        er_bail!("missing workspace.package.version");
     }
+
     Ok(out)
 }
 
@@ -443,7 +490,6 @@ fn changelog_section<'a>(changelog: &'a str, header: &str) -> Option<&'a str> {
     let prefix = format!("## [{header}]");
     let mut offset = 0;
     let mut start = None;
-
     for line in changelog.split_inclusive('\n') {
         let line_no_nl = line.strip_suffix('\n').unwrap_or(line);
         if let Some(s) = start {
@@ -524,20 +570,29 @@ fn split_unreleased_body(body: &str) -> (Option<&str>, &str) {
     (existing, rest.trim_start_matches('\n'))
 }
 
+#[derive(Er)]
+pub struct SetSummaryError {
+    pub msg: &'static str,
+}
+
 fn set_unreleased_summary(
     changelog: &str,
     summary: Option<&str>,
-) -> ErResult<String, ReleaseError> {
+) -> ErResult<String, SetSummaryError> {
     let marker = "## [Unreleased]\n";
-    let Some((head, body)) = changelog.split_once(marker) else {
-        return Err(ReleaseError::invalid("no [Unreleased] section").into());
-    };
+    let (head, body) = changelog.split_once(marker).er("no [Unreleased] section")?;
     let (_, entries) = split_unreleased_body(body);
     let summary_text = match summary.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => format!("{s}\n\n"),
         None => String::new(),
     };
+
     Ok(format!("{head}{marker}\n{summary_text}{entries}"))
+}
+
+#[derive(Er)]
+pub struct PromoteChangelogError {
+    pub msg: &'static str,
 }
 
 fn promote_changelog(
@@ -547,11 +602,9 @@ fn promote_changelog(
     summary: Option<&str>,
     repo_url: &str,
     today: &str,
-) -> ErResult<String, ReleaseError> {
+) -> ErResult<String, PromoteChangelogError> {
     let marker = "## [Unreleased]\n";
-    let Some((head, body)) = changelog.split_once(marker) else {
-        return Err(ReleaseError::invalid("no [Unreleased] section").into());
-    };
+    let (head, body) = changelog.split_once(marker).er("no [Unreleased] section")?;
     let (existing_summary, entries) = split_unreleased_body(body);
     let effective_summary = summary
         .map(str::trim)
@@ -563,6 +616,7 @@ fn promote_changelog(
         section.push_str(s);
         section.push_str("\n\n");
     }
+
     let text = format!("{head}{marker}\n{section}{entries}");
 
     let links = format!(
@@ -582,12 +636,11 @@ fn promote_changelog(
             out.push_str(line);
         }
     }
+
     if !replaced {
-        return Err(ReleaseError::invalid(
-            "no [Unreleased]: link line to anchor the compare links to",
-        )
-        .into());
+        er_bail!("missing [Unreleased] link");
     }
+
     Ok(out)
 }
 
@@ -615,20 +668,35 @@ fn semver_checks_release_type(release_type: &str, baseline: Version) -> &'static
     }
 }
 
+#[derive(Er)]
+pub struct ExistingTagError {
+    pub tag: String,
+}
+
+#[derive(Er)]
+pub struct PreviousReleaseError {
+    pub version: String,
+    pub msg: &'static str,
+}
+
 fn previous_release_baseline(
     tags: &[Version],
     version: Version,
-) -> ErResult<Version, ReleaseError> {
-    if tags.iter().any(|&tagged| tagged > version) {
-        return Err(
-            ReleaseError::invalid(format!("a release after v{version} is already tagged")).into(),
+) -> ErResult<Version, PreviousReleaseError> {
+    if let Some(latest) = tags.iter().max()
+        && *latest > version
+    {
+        er_bail!(
+            (version.to_string(), "newer release already tagged"),
+            ExistingTagError::new(format!("v{latest}"))
         );
     }
+
     tags.iter()
         .copied()
         .filter(|tagged| !tagged.is_rc() && *tagged < version.final_version())
         .max()
-        .ok_or_else(|| ReleaseError::invalid("no vX.Y.Z tag found").into())
+        .er(|_| (version.to_string(), "no earlier stable release tag"))
 }
 
 fn unwrap_markdown(text: &str) -> String {
@@ -641,7 +709,6 @@ fn unwrap_markdown(text: &str) -> String {
 
     let mut lines: Vec<String> = Vec::new();
     let mut fenced = false;
-
     for line in text.lines() {
         let body = line.trim_start();
         if body.starts_with("```") {
@@ -656,8 +723,7 @@ fn unwrap_markdown(text: &str) -> String {
                 .is_some_and(|prev| !prev.trim().is_empty() && !prev.trim_start().starts_with('#'))
             && !block_start.is_match(body);
 
-        if continues {
-            let last = lines.last_mut().expect("checked non-empty");
+        if continues && let Some(last) = lines.last_mut() {
             let trimmed = last.trim_end().to_owned();
             *last = format!("{trimmed} {body}");
         } else {
@@ -670,29 +736,41 @@ fn unwrap_markdown(text: &str) -> String {
     format!("{}\n", collapsed.trim_matches('\n'))
 }
 
-fn release_notes(version: Version) -> ErResult<String, ReleaseError> {
-    let path = Path::new("CHANGELOG.md");
-    let changelog = fs::read_to_string(path).er(|| ReleaseError::io(path))?;
+#[derive(Er)]
+pub struct ReleaseNotesError {
+    pub header: String,
+    pub msg: &'static str,
+}
+
+fn release_notes(version: Version) -> ErResult<String, ReleaseNotesError> {
     let version_str = version.to_string();
     let header = if version.is_rc() {
         "Unreleased"
     } else {
         version_str.as_str()
     };
-    let section = changelog_section(&changelog, header)
-        .ok_or_else(|| ReleaseError::invalid(format!("CHANGELOG.md has no [{header}] section")))?;
+
+    let changelog = read_file(Path::new("CHANGELOG.md")).er((header, "read changelog"))?;
+    let section = changelog_section(&changelog, header).er((header, "not in CHANGELOG.md"))?;
+
     Ok(unwrap_markdown(section))
 }
 
-fn changelog_diff(base: &str) -> ErResult<String, ReleaseError> {
+#[derive(Er)]
+pub struct ChangelogDiffError {
+    pub base: String,
+    pub msg: &'static str,
+}
+
+fn changelog_diff(base: &str) -> ErResult<String, ChangelogDiffError> {
     let repo = git::here();
-    if !git_result(repo.is_commit(base))? {
-        return Err(ReleaseError::invalid(format!(
-            "no such commit: '{base}' (a shallow clone has no remote branches)"
-        ))
-        .into());
+    if !repo.is_commit(base).er((base, "look up commit"))? {
+        er_bail!((base, "unknown base commit"));
     }
-    Ok(git_result(repo.path_diff_from_base(base, "CHANGELOG.md"))?
+
+    Ok(repo
+        .path_diff_from_base(base, "CHANGELOG.md")
+        .er((base, "diff CHANGELOG.md"))?
         .trim()
         .to_owned())
 }
@@ -710,108 +788,126 @@ fn is_release_subject(subject: &str, tag: &str) -> bool {
     !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit())
 }
 
+#[derive(Er)]
+pub struct MismatchError {
+    pub found: String,
+    pub expected: String,
+}
+
+#[derive(Er)]
+pub struct ReleaseBranchError {
+    pub branch: String,
+    pub msg: &'static str,
+}
+
+fn check_release_branch(branch: &str) -> ErResult<(), ReleaseBranchError> {
+    if git::here()
+        .branch_exists(branch)
+        .er((branch, "look up branch"))?
+    {
+        er_bail!((branch, "branch already exists"));
+    }
+
+    Ok(())
+}
+
+#[derive(Er)]
+pub struct CmdPrepareError {
+    pub tag: String,
+    pub msg: &'static str,
+}
+
 fn cmd_prepare(
     root: &Path,
     version: Version,
     summary_arg: Option<&str>,
     summary_file: Option<&Path>,
     skip_api_delta: bool,
-) -> ErResult<(), ReleaseError> {
+) -> ErResult<(), CmdPrepareError> {
     let tag = format!("v{version}");
     let branch = format!("release-{tag}");
+    let repo = git::here();
 
-    if git_result(git::here().current_branch())? != "master" {
-        return Err(ReleaseError::invalid("not on master; prepare a release from master").into());
+    let e = |msg| (&tag, msg);
+
+    let current_branch = repo.current_branch().er(e("read branch"))?;
+    if current_branch != "master" {
+        er_bail!(
+            e("wrong branch"),
+            MismatchError::new(current_branch, "master")
+        );
     }
-    if !worktree_clean()? {
-        return Err(ReleaseError::invalid("working tree is dirty; commit or stash first").into());
+    if !repo.is_clean().er(e("read working tree"))? {
+        er_bail!(e("dirty working tree"));
     }
-    git_result(git::here().fetch_tags())?;
 
-    let tags = tagged_versions()?;
-    let previous = tags.iter().copied().max();
-    let previous_stable = tags.iter().copied().filter(|v| !v.is_rc()).max();
-    let Some(previous_stable) = previous_stable else {
-        return Err(ReleaseError::invalid(
-            "no vX.Y.Z tag found; run `git fetch --tags` (a shallow clone has none)",
-        )
-        .into());
-    };
-    let previous = previous.expect("previous_stable implies previous");
-    let pkg_manifest = manifest()?;
-    let current = parse_version(&pkg_manifest.version)?;
+    repo.fetch_tags().er(e("fetch tags"))?;
 
-    if !(previous < version) {
-        return Err(ReleaseError::invalid(format!(
-            "{version} does not come after the last tag (v{previous})"
-        ))
-        .into());
+    let tags = tagged_versions().er(e("list releases"))?;
+    let previous = tags.iter().copied().max().er(e("no release tags"))?;
+    let previous_stable = tags
+        .iter()
+        .copied()
+        .filter(|v| !v.is_rc())
+        .max()
+        .er(e("no stable release tags"))?;
+
+    let pkg_manifest = manifest().er(e("read version"))?;
+    let current: Version = pkg_manifest
+        .version
+        .parse()
+        .er(e("bad version in Cargo.toml"))?;
+
+    if tags.contains(&version) {
+        er_bail!(e("version already tagged"));
+    }
+    if previous > version {
+        er_bail!(
+            e("newer release already tagged"),
+            ExistingTagError::new(format!("v{previous}"))
+        );
     }
     if previous.is_rc() && previous.final_version() != version.final_version() {
-        return Err(ReleaseError::invalid(format!(
-            "v{previous} is a candidate of {}; finish or abandon that cycle before releasing {version}",
-            previous.final_version()
-        ))
-        .into());
+        er_bail!(
+            e("unfinished release candidate"),
+            ExistingTagError::new(format!("v{previous}"))
+        );
     }
     if current != previous {
-        return Err(ReleaseError::invalid(format!(
-            "Cargo.toml reads {current}; between releases it reads the last tag (v{previous})"
-        ))
-        .into());
-    }
-    if git_result(git::here().tag_exists(&tag))? {
-        return Err(ReleaseError::invalid(format!("tag {tag} already exists")).into());
-    }
-    if git_result(git::here().branch_exists(&branch))? {
-        return Err(ReleaseError::invalid(format!(
-            "branch {branch} already exists; delete it or finish that release first"
-        ))
-        .into());
+        er_bail!(
+            e("Cargo.toml differs from last tag"),
+            MismatchError::new(current.to_string(), previous.to_string())
+        );
     }
 
+    check_release_branch(&branch).er(e("check release branch"))?;
+
     let changelog_path = Path::new("CHANGELOG.md");
-    let changelog = fs::read_to_string(changelog_path).er(|| ReleaseError::io(changelog_path))?;
-    if changelog_section(&changelog, "Unreleased")
-        .unwrap_or("")
-        .trim()
-        .is_empty()
-    {
-        return Err(ReleaseError::invalid(
-            "CHANGELOG.md [Unreleased] is empty; nothing to release",
-        )
-        .into());
+    let changelog = read_file(changelog_path).er(e("read changelog"))?;
+    let unreleased =
+        changelog_section(&changelog, "Unreleased").er(e("missing [Unreleased] section"))?;
+    if unreleased.trim().is_empty() {
+        er_bail!(e("empty [Unreleased] section"));
     }
 
     let release_type = version.final_version().release_type(previous_stable);
     let required = cycle_release_type(&changelog);
     if !bump_allows(release_type, required) {
-        return Err(ReleaseError::invalid(format!(
-            "CHANGELOG.md [Unreleased] lists breaking changes, which take the next minor; \
-             {version} is a {release_type} release"
-        ))
-        .into());
+        er_bail!(
+            e("version bump too small"),
+            MismatchError::new(release_type, required)
+        );
     }
 
     let summary_owned: Option<String> = if let Some(path) = summary_file {
-        if !path.is_file() {
-            return Err(ReleaseError::invalid(format!(
-                "summary file not found: {}",
-                path.display()
-            ))
-            .into());
-        }
-        Some(fs::read_to_string(path).er(|| ReleaseError::io(path))?)
+        Some(read_file(path).er(e("read summary"))?)
     } else {
         summary_arg.map(ToOwned::to_owned)
     };
 
     let version_str = version.to_string();
     if !version.is_rc() && changelog_section(&changelog, &version_str).is_some() {
-        return Err(ReleaseError::invalid(format!(
-            "CHANGELOG.md already has a [{version}] section"
-        ))
-        .into());
+        er_bail!(e("version already in CHANGELOG.md"));
     }
 
     note(&format!("Preparing {tag} after v{previous}"));
@@ -823,23 +919,26 @@ fn cmd_prepare(
         let release_type_word = semver_checks_release_type(release_type, previous_stable);
         let baseline_str = previous_stable.to_string();
         semver::check_all(root, release_type_word, Some(&baseline_str), None, None)
-            .er(ReleaseError::semver)?;
+            .er(e("check API"))?;
         note("API compatibility passed");
     }
 
     note(&format!(
         "Setting the published package versions to {version}"
     ));
-    let names: Vec<String> = published_packages()?.into_iter().map(|p| p.name).collect();
+    let names: Vec<String> = published_packages()
+        .er(e("list packages"))?
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
     let cargo_toml = Path::new("Cargo.toml");
-    let cargo_toml_text = fs::read_to_string(cargo_toml).er(|| ReleaseError::io(cargo_toml))?;
-    let updated_manifest = set_workspace_version(&cargo_toml_text, &version_str, &names)?;
-    fs::write(cargo_toml, updated_manifest).er(|| ReleaseError::io(cargo_toml))?;
+    let cargo_toml_text = read_file(cargo_toml).er(e("read manifest"))?;
+    let updated_manifest =
+        set_workspace_version(&cargo_toml_text, &version_str, &names).er(e("update Cargo.toml"))?;
+    write_file(cargo_toml, &updated_manifest).er(e("update Cargo.toml"))?;
 
-    for lock in [Path::new("Cargo.lock"), Path::new("fuzz/Cargo.lock")] {
-        let lock_text = fs::read_to_string(lock).er(|| ReleaseError::io(lock))?;
-        let updated_lock = set_lock_versions(&lock_text, &version_str, &names)?;
-        fs::write(lock, updated_lock).er(|| ReleaseError::io(lock))?;
+    for lock in ["Cargo.lock", "fuzz/Cargo.lock"] {
+        update_lockfile(Path::new(lock), &version_str, &names).er(e("update lockfile"))?;
     }
 
     if version.is_rc() {
@@ -848,8 +947,9 @@ fn cmd_prepare(
             .is_some_and(|s| !s.trim().is_empty())
         {
             note("Adding summary to CHANGELOG.md [Unreleased]");
-            let updated = set_unreleased_summary(&changelog, summary_owned.as_deref())?;
-            fs::write(changelog_path, updated).er(|| ReleaseError::io(changelog_path))?;
+            let updated = set_unreleased_summary(&changelog, summary_owned.as_deref())
+                .er(e("update CHANGELOG.md"))?;
+            write_file(changelog_path, &updated).er(e("update CHANGELOG.md"))?;
         }
     } else {
         note(&format!(
@@ -863,8 +963,9 @@ fn cmd_prepare(
             summary_owned.as_deref(),
             &pkg_manifest.repository,
             &today,
-        )?;
-        fs::write(changelog_path, promoted).er(|| ReleaseError::io(changelog_path))?;
+        )
+        .er(e("promote CHANGELOG.md"))?;
+        write_file(changelog_path, &promoted).er(e("update CHANGELOG.md"))?;
     }
 
     note("Checking and packaging the published workspace packages");
@@ -872,35 +973,50 @@ fn cmd_prepare(
         "cargo",
         &["check", "--locked", "--all-features", "-p", CRATE],
         None,
-    )?;
+    )
+    .er(e("cargo check"))?;
     run_cmd(
         "cargo",
         &["fetch", "--locked", "--manifest-path", "fuzz/Cargo.toml"],
         None,
-    )?;
+    )
+    .er(e("fetch fuzz dependencies"))?;
     run_cmd(
         "cargo",
         &["publish", "--dry-run", "--allow-dirty", "--workspace"],
         None,
-    )?;
+    )
+    .er(e("cargo publish --dry-run"))?;
 
     note(&format!(
         "Prepared {tag} in the working tree. Next: `just release::pr {version}`"
     ));
-    git_result(git::here().print_status())
+    repo.print_status().er(e("print status"))
 }
 
-fn cmd_release_type(base: &str, for_semver_checks: bool) -> ErResult<(), ReleaseError> {
-    let path = Path::new("CHANGELOG.md");
-    let changelog = fs::read_to_string(path).er(|| ReleaseError::io(path))?;
-    let diff = changelog_diff(base)?;
+#[derive(Er)]
+pub struct CmdReleaseTypeError {
+    pub base: String,
+}
+
+fn cmd_release_type(base: &str, for_semver_checks: bool) -> ErResult<(), CmdReleaseTypeError> {
+    let changelog = read_file(Path::new("CHANGELOG.md")).er(base)?;
+    let diff = changelog_diff(base).er(base)?;
     let mut release_type = pull_request_release_type(&changelog, &diff);
     if for_semver_checks {
-        let baseline = parse_version(&manifest()?.version)?;
+        let baseline = manifest().er(base)?.version.parse().er(base)?;
         release_type = semver_checks_release_type(release_type, baseline);
     }
+
     println!("{release_type}");
+
     Ok(())
+}
+
+#[derive(Er)]
+pub struct CmdCheckApiError {
+    pub base: String,
+    pub msg: &'static str,
 }
 
 fn cmd_check_api(
@@ -908,22 +1024,35 @@ fn cmd_check_api(
     base: &str,
     package: Option<&str>,
     profile: Option<&str>,
-) -> ErResult<(), ReleaseError> {
-    let diff = changelog_diff(base)?;
-    let version = parse_version(&manifest()?.version)?;
-    let base_cargo_text = git_result(git::here().file_at(base, "Cargo.toml"))?;
-    let base_manifest: WorkspaceManifest = toml::from_str(&base_cargo_text)
-        .map_err(|e| ReleaseError::invalid(format!("invalid {base}:Cargo.toml: {e}")))?;
-    let base_version = parse_version(&base_manifest.workspace.package.version)?;
+) -> ErResult<(), CmdCheckApiError> {
+    let e = |msg| (base, msg);
+
+    let diff = changelog_diff(base).er(e("diff changelog"))?;
+    let version: Version = manifest()
+        .er(e("read version"))?
+        .version
+        .parse()
+        .er(e("bad version in Cargo.toml"))?;
+    let base_cargo_text = git::here()
+        .file_at(base, "Cargo.toml")
+        .er(e("read Cargo.toml at base"))?;
+    let base_manifest: WorkspaceManifest =
+        toml::from_str(&base_cargo_text).er(e("invalid base Cargo.toml"))?;
+    let base_version = base_manifest
+        .workspace
+        .package
+        .version
+        .parse()
+        .er(e("invalid base version"))?;
 
     let baseline = if version != base_version {
-        Some(previous_release_baseline(&tagged_versions()?, version)?)
+        let tags = tagged_versions().er(e("list releases"))?;
+        Some(previous_release_baseline(&tags, version).er(e("find previous release"))?)
     } else {
         None
     };
 
-    let path = Path::new("CHANGELOG.md");
-    let changelog = fs::read_to_string(path).er(|| ReleaseError::io(path))?;
+    let changelog = read_file(Path::new("CHANGELOG.md")).er(e("read changelog"))?;
     let release_type = pull_request_release_type(&changelog, &diff);
     let release_type_word = semver_checks_release_type(release_type, baseline.unwrap_or(version));
     let baseline_str = baseline.map(|v| v.to_string());
@@ -935,73 +1064,61 @@ fn cmd_check_api(
         package,
         profile,
     )
-    .er(ReleaseError::semver)
+    .er(e("check API"))
 }
 
-fn cmd_pr(version: Version) -> ErResult<(), ReleaseError> {
+#[derive(Er)]
+pub struct CmdPrError {
+    pub tag: String,
+    pub msg: &'static str,
+}
+
+fn cmd_pr(version: Version) -> ErResult<(), CmdPrError> {
     let tag = format!("v{version}");
     let branch = format!("release-{tag}");
+    let repo = git::here();
 
-    if git_result(git::here().current_branch())? != "master" {
-        return Err(ReleaseError::invalid("not on master; run this where `prepare` ran").into());
-    }
-    let current = manifest()?.version;
-    if current != version.to_string() {
-        return Err(ReleaseError::invalid(format!(
-            "Cargo.toml reads {current}, not {version}; run `just release::prepare {version}` first"
-        ))
-        .into());
+    let e = |msg| (&tag, msg);
+
+    let current_branch = repo.current_branch().er(e("read branch"))?;
+    if current_branch != "master" {
+        er_bail!(
+            e("wrong branch"),
+            MismatchError::new(current_branch, "master")
+        );
     }
 
-    let changed = changed_files()?;
-    if changed.is_empty() {
-        return Err(ReleaseError::invalid(format!(
-            "nothing to commit; run `just release::prepare {version}` first"
-        ))
-        .into());
+    let current = manifest().er(e("read version"))?.version;
+    let expected = version.to_string();
+    if current != expected {
+        er_bail!(
+            e("wrong version in Cargo.toml"),
+            MismatchError::new(current, expected)
+        );
     }
-    let allowed: BTreeSet<&str> = RELEASE_FILES.iter().copied().collect();
-    let unexpected: Vec<&str> = changed
-        .iter()
-        .map(String::as_str)
-        .filter(|f| !allowed.contains(f))
-        .collect();
-    if !unexpected.is_empty() {
-        return Err(ReleaseError::invalid(format!(
-            "changed files outside the release: {}",
-            unexpected.join(", ")
-        ))
-        .into());
-    }
-    if git_result(git::here().branch_exists(&branch))? {
-        return Err(ReleaseError::invalid(format!(
-            "branch {branch} already exists; delete it or finish that release first"
-        ))
-        .into());
-    }
+
+    let changed = changed_release_files().er(e("check changed files"))?;
+
+    check_release_branch(&branch).er(e("check release branch"))?;
 
     note(&format!("Committing on {branch}"));
-    git_result(git::here().create_branch(&branch))?;
+    repo.create_branch(&branch).er(e("create release branch"))?;
     let changed_paths: Vec<&str> = changed.iter().map(String::as_str).collect();
-    git_result(git::here().stage(&changed_paths))?;
+    repo.stage(&changed_paths).er(e("stage release"))?;
     let commit_msg = format!("Release {tag}");
-    git_result(git::here().commit(&commit_msg))?;
-    git_result(git::here().print_head_summary())?;
+    repo.commit(&commit_msg).er(e("commit release"))?;
+    repo.print_head_summary().er(e("print commit"))?;
 
     print!("Push {branch} and open the pull request? [y/N] ");
-    io::stdout()
-        .flush()
-        .map_err(|e| ReleaseError::invalid(format!("stdout flush failed: {e}")))?;
+    io::stdout().flush().er(e("print question"))?;
     let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| ReleaseError::invalid(format!("stdin read failed: {e}")))?;
+    io::stdin().read_line(&mut answer).er(e("read answer"))?;
     if !answer.trim().eq_ignore_ascii_case("y") {
         note(&format!("Not pushed. The commit is on {branch}"));
         return Ok(());
     }
 
-    git_result(git::here().push_new_branch(&branch))?;
+    repo.push_new_branch(&branch).er(e("push release branch"))?;
     run_cmd(
         "gh",
         &[
@@ -1018,64 +1135,117 @@ fn cmd_pr(version: Version) -> ErResult<(), ReleaseError> {
         ],
         None,
     )
+    .er(e("open pull request"))
+}
+
+#[derive(Er)]
+pub struct PackageVersionError {
+    pub package: String,
+    pub version: String,
+}
+
+#[derive(Er)]
+pub struct ReleaseCommitError {
+    pub sha: String,
+    pub msg: &'static str,
+}
+
+fn check_release_commit(sha: &str, tag: &str) -> ErResult<(), ReleaseCommitError> {
+    let repo = git::here();
+    let e = |msg| (sha, msg);
+
+    if !repo
+        .is_ancestor(sha, "origin/master")
+        .er(e("compare HEAD with origin/master"))?
+    {
+        er_bail!(e("HEAD is not on origin/master"));
+    }
+
+    let subject = repo.head_subject().er(e("read HEAD"))?;
+    if !is_release_subject(&subject, tag) {
+        er_bail!(
+            e("not the release commit"),
+            MismatchError::new(subject, format!("Release {tag}"))
+        );
+    }
+
+    Ok(())
+}
+
+#[derive(Er)]
+pub struct ListReleasesError;
+
+fn release_exists(tag: &str) -> ErResult<bool, ListReleasesError> {
+    let output = Command::new("gh")
+        .args([
+            "api",
+            "repos/{owner}/{repo}/releases?per_page=100",
+            "--paginate",
+            "--jq",
+            ".[].tag_name",
+        ])
+        .output()
+        .er(())?;
+    util::check_output(&output).er(())?;
+
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|name| name == tag))
+}
+
+#[derive(Er)]
+pub struct CmdPublishError {
+    pub tag: String,
+    pub msg: &'static str,
 }
 
 fn cmd_publish(
     root: &Path,
-    version_arg: Option<Version>,
+    pkg_manifest: &WorkspacePackage,
+    version: Version,
     skip_api_delta: bool,
     dry_run: bool,
-) -> ErResult<(), ReleaseError> {
-    let pkg_manifest = manifest()?;
-    let current = pkg_manifest.version;
-    let version = match version_arg {
-        Some(v) => v,
-        None => parse_version(&current)?,
-    };
+) -> ErResult<(), CmdPublishError> {
     let version_str = version.to_string();
     let tag = format!("v{version}");
-    let sha = git_result(git::here().head())?;
+    let repo = git::here();
 
-    if current != version_str {
-        return Err(ReleaseError::invalid(format!(
-            "Cargo.toml reads {current}, not {version}; publish from the merged release commit"
-        ))
-        .into());
+    let e = |msg| (&tag, msg);
+
+    let sha = repo.head().er(e("read HEAD"))?;
+
+    if pkg_manifest.version != version_str {
+        er_bail!(
+            e("wrong version in Cargo.toml"),
+            MismatchError::new(&pkg_manifest.version, &version_str)
+        );
     }
-    if !worktree_clean()? {
-        return Err(ReleaseError::invalid("working tree is dirty").into());
-    }
-    git_result(git::here().fetch_master_and_tags())?;
-    if !git_result(git::here().is_ancestor(&sha, "origin/master"))? {
-        return Err(ReleaseError::invalid("HEAD is not on origin/master").into());
-    }
-    let subject = git_result(git::here().head_subject())?;
-    if !is_release_subject(&subject, &tag) {
-        return Err(ReleaseError::invalid(format!("HEAD is not the Release {tag} commit")).into());
+    if !repo.is_clean().er(e("read working tree"))? {
+        er_bail!(e("dirty working tree"));
     }
 
-    let changelog_path = Path::new("CHANGELOG.md");
-    let changelog = fs::read_to_string(changelog_path).er(|| ReleaseError::io(changelog_path))?;
+    repo.fetch_master_and_tags()
+        .er(e("fetch master and tags"))?;
+
+    check_release_commit(&sha, &tag).er(e("check release commit"))?;
+
+    let changelog = read_file(Path::new("CHANGELOG.md")).er(e("read changelog"))?;
     if !version.is_rc() && changelog_section(&changelog, &version_str).is_none() {
-        return Err(ReleaseError::invalid(format!(
-            "CHANGELOG.md has no [{version}] section; run `just release::prepare` first"
-        ))
-        .into());
+        er_bail!(e("version missing from CHANGELOG.md"));
     }
 
-    let packages = published_packages()?;
-    for package in &packages {
-        if package.version != version_str {
-            return Err(ReleaseError::invalid(format!(
-                "{} reads {}, not {version}",
-                package.name, package.version
-            ))
-            .into());
-        }
-    }
+    let packages = published_packages().er(e("list packages"))?;
+    let mismatches = packages
+        .iter()
+        .filter(|pkg| pkg.version != version_str)
+        .map(|pkg| PackageVersionError::new(&pkg.name, &pkg.version));
+    er_all!(e("wrong package version"), mismatches)?;
 
-    let previous_stable = previous_release_baseline(&tagged_versions()?, version)?;
+    let tags = tagged_versions().er(e("list releases"))?;
+    let previous_stable =
+        previous_release_baseline(&tags, version).er(e("find previous release"))?;
     let release_type = version.final_version().release_type(previous_stable);
+
     if skip_api_delta {
         warn("Skipping the public-API delta gate (--skip-api-delta)");
     } else {
@@ -1085,7 +1255,7 @@ fn cmd_publish(
         let release_type_word = semver_checks_release_type(release_type, previous_stable);
         let baseline_str = previous_stable.to_string();
         semver::check_all(root, release_type_word, Some(&baseline_str), None, None)
-            .er(ReleaseError::semver)?;
+            .er(e("check API"))?;
         note("API compatibility passed");
     }
 
@@ -1094,8 +1264,10 @@ fn cmd_publish(
         "cargo",
         &["check", "--locked", "--all-features", "-p", CRATE],
         None,
-    )?;
-    run_cmd("cargo", &["publish", "--dry-run", "--workspace"], None)?;
+    )
+    .er(e("cargo check"))?;
+    run_cmd("cargo", &["publish", "--dry-run", "--workspace"], None)
+        .er(e("cargo publish --dry-run"))?;
 
     if dry_run {
         note(&format!("Dry run: {tag} would be published from {sha}"));
@@ -1106,7 +1278,7 @@ fn cmd_publish(
     for package in &packages {
         let url = format!("https://crates.io/api/v1/crates/{}/{version}", package.name);
         let published = util::http_get_optional(&url, &user_agent)
-            .er(ReleaseError::util)?
+            .er(e("query crates.io"))?
             .is_some();
         if published {
             note(&format!(
@@ -1118,46 +1290,40 @@ fn cmd_publish(
                 "Publishing {} {version} to crates.io",
                 package.name
             ));
-            run_cmd("cargo", &["publish", "-p", &package.name], None)?;
+            run_cmd("cargo", &["publish", "-p", &package.name], None).er(e("publish package"))?;
         }
     }
 
-    if let Some(remote_sha) = git_result(git::here().remote_tag_target(&tag))? {
+    let remote_sha = repo
+        .remote_tag_target(&tag)
+        .er(e("look up tag on origin"))?;
+    if let Some(remote_sha) = remote_sha {
         if remote_sha != sha {
-            return Err(ReleaseError::invalid(format!(
-                "{tag} already exists at {remote_sha}, not at {sha}"
-            ))
-            .into());
+            er_bail!(
+                e("remote tag mismatch"),
+                MismatchError::new(remote_sha, &sha)
+            );
         }
         note(&format!("{tag} already exists"));
     } else {
-        if git_result(git::here().tag_exists(&tag))? {
-            let local_target = git_result(git::here().local_tag_target(&tag))?;
-            if local_target != sha {
-                return Err(ReleaseError::invalid(format!(
-                    "local {tag} exists at {local_target}, not at {sha}"
-                ))
-                .into());
+        if repo.tag_exists(&tag).er(e("look up tag"))? {
+            let local_sha = repo.local_tag_target(&tag).er(e("look up tag"))?;
+            if local_sha != sha {
+                er_bail!(e("local tag mismatch"), MismatchError::new(local_sha, &sha));
             }
         } else {
             note(&format!("Tagging {tag}"));
             let msg = format!("Release {tag}");
-            git_result(git::here().create_annotated_tag(&tag, &msg))?;
+            repo.create_annotated_tag(&tag, &msg).er(e("create tag"))?;
         }
-        git_result(git::here().push_tag(&tag))?;
+        repo.push_tag(&tag).er(e("push tag"))?;
     }
 
-    let gh_view = Command::new("gh")
-        .args(["release", "view", &tag])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| ReleaseError::command_failed(format!("gh release view: {e}")))?;
-    if gh_view.success() {
+    if release_exists(&tag).er(e("list GitHub releases with gh"))? {
         note(&format!("GitHub release {tag} already exists"));
     } else {
         note(&format!("Creating GitHub release {tag}"));
-        let mut notes = release_notes(version)?;
+        let mut notes = release_notes(version).er(e("write release notes"))?;
         notes.push_str(&format!(
             "\n**Full changelog:** {}/compare/v{previous_stable}...{tag}\n",
             pkg_manifest.repository
@@ -1175,33 +1341,39 @@ fn cmd_publish(
         if version.is_rc() {
             args.push("--prerelease");
         }
-        run_cmd("gh", &args, Some(&notes))?;
+        run_cmd("gh", &args, Some(&notes)).er(e("create GitHub release"))?;
     }
 
     note(&format!("Done: {tag}"));
+
     if skip_api_delta {
         warn(&format!(
             "{tag} was published without the public-API delta check (--skip-api-delta)"
         ));
     }
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use er::ErTest;
+
     use super::*;
 
     #[test]
-    fn version_ordering_puts_rc_before_final() {
-        let rc1: Version = "0.49.0-rc.1".parse().unwrap();
-        let rc2: Version = "0.49.0-rc.2".parse().unwrap();
-        let final_v: Version = "0.49.0".parse().unwrap();
+    fn version_ordering_puts_rc_before_final() -> ErTest {
+        let rc1: Version = "0.49.0-rc.1".parse()?;
+        let rc2: Version = "0.49.0-rc.2".parse()?;
+        let final_v: Version = "0.49.0".parse()?;
         assert!(rc1 < rc2);
         assert!(rc2 < final_v);
+
+        Ok(())
     }
 
     #[test]
-    fn set_lock_versions_updates_exact_packages_only() {
+    fn set_lock_versions_updates_exact_packages_only() -> ErTest {
         let lock = "\
 [[package]]
 name = \"hdf5-pure\"
@@ -1211,10 +1383,11 @@ version = \"0.48.0\"
 name = \"hdf5-pure-core\"
 version = \"0.48.0\"
 ";
-        let updated = set_lock_versions(lock, "0.49.0", &["hdf5-pure".to_owned()])
-            .unwrap_or_else(|e| panic!("{}", e.er_report()));
+        let updated = set_lock_versions(lock, "0.49.0", &["hdf5-pure".to_owned()])?;
         assert!(updated.contains("name = \"hdf5-pure\"\nversion = \"0.49.0\""));
         assert!(updated.contains("name = \"hdf5-pure-core\"\nversion = \"0.48.0\""));
+
+        Ok(())
     }
 
     #[test]
@@ -1243,20 +1416,21 @@ version = \"0.48.0\"
     }
 
     #[test]
-    fn promote_changelog_inserts_dated_section_and_links() {
+    fn promote_changelog_inserts_dated_section_and_links() -> ErTest {
         let changelog = "## [Unreleased]\n\n### Fixed\n\n- Fix.\n\n[Unreleased]: https://example.com/compare/v0.48.0...HEAD\n";
         let out = promote_changelog(
             changelog,
-            "0.49.0".parse().unwrap(),
-            "0.48.0".parse().unwrap(),
+            "0.49.0".parse()?,
+            "0.48.0".parse()?,
             Some("Summary."),
             "https://example.com",
             "2026-12-30",
-        )
-        .unwrap_or_else(|e| panic!("{}", e.er_report()));
+        )?;
         assert!(
             out.contains("## [Unreleased]\n\n## [0.49.0] - 2026-12-30\n\nSummary.\n\n### Fixed")
         );
         assert!(out.contains("[Unreleased]: https://example.com/compare/v0.49.0...HEAD\n[0.49.0]: https://example.com/compare/v0.48.0...v0.49.0\n"));
+
+        Ok(())
     }
 }

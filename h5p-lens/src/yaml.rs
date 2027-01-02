@@ -1,15 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use er::{Er, ErContextExt as _, ErResult};
+use er::{Er, ErContextExt as _, ErResult, er_bail};
 use serde::Deserialize;
-
-#[derive(Clone, Eq, Er, PartialEq)]
-pub enum YamlError {
-    Io { path: PathBuf },
-    Parse { path: PathBuf },
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FixtureClass {
@@ -57,26 +52,34 @@ struct RawH5Cve {
     family: Option<String>,
 }
 
+#[derive(Er)]
+pub struct LoadMetadataError {
+    pub path: PathBuf,
+}
+
 impl CorpusMetadata {
-    pub fn load(work_dir: &Path) -> ErResult<Self, YamlError> {
+    pub fn load(work_dir: &Path) -> ErResult<Self, LoadMetadataError> {
         let dir = work_dir.join("h5policy/tests/expected");
-        if !dir.is_dir() {
-            return Ok(Self::default());
-        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => er_bail!(&dir, error),
+        };
+
         let mut paths = Vec::new();
-        for entry in fs::read_dir(&dir).er(|| YamlError::io(&dir))? {
-            let path = entry.er(|| YamlError::io(&dir))?.path();
+        for entry in entries {
+            let path = entry.er(&dir)?.path();
             if path.extension().and_then(|e| e.to_str()) == Some("yml") {
                 paths.push(path);
             }
         }
+
         paths.sort();
 
         let mut expectations: BTreeMap<String, Vec<Expectation>> = BTreeMap::new();
         for path in paths {
-            let text = fs::read_to_string(&path).er(|| YamlError::io(&path))?;
-            let raw: RawExpectation =
-                serde_saphyr::from_str(&text).er(|| YamlError::parse(&path))?;
+            let text = fs::read_to_string(&path).er(&path)?;
+            let raw: RawExpectation = serde_saphyr::from_str(&text).er(&path)?;
             let file = normalize_fixture_path(&raw.file);
             let exp = Expectation {
                 file: file.clone(),
@@ -86,6 +89,7 @@ impl CorpusMetadata {
             };
             expectations.entry(file).or_default().push(exp);
         }
+
         Ok(Self { expectations })
     }
 
@@ -152,30 +156,29 @@ fn normalize_fixture_path(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use er::ErTest;
+
     use super::*;
 
     #[test]
-    fn classifies_valid_corrupt_and_gap_expectations() {
-        let dir = tempfile::tempdir().unwrap();
+    fn classifies_valid_corrupt_and_gap_expectations() -> ErTest {
+        let dir = tempfile::tempdir()?;
         let expected = dir.path().join("h5policy/tests/expected");
-        fs::create_dir_all(&expected).unwrap();
+        fs::create_dir_all(&expected)?;
         fs::write(
             expected.join("a.yml"),
             "file: valid/ok.h5\nexpected_decision: accept\n",
-        )
-        .unwrap();
+        )?;
         fs::write(
             expected.join("b.yml"),
             "file: malformed/bad.h5\nexpected_decision: reject_corrupt\nrequired_findings: [H5_BAD]\n",
-        )
-        .unwrap();
+        )?;
         fs::write(
             expected.join("c.yml"),
             "file: valid/gap.h5\nexpected_decision: unsupported_coverage_gap\n",
-        )
-        .unwrap();
+        )?;
 
-        let meta = CorpusMetadata::load(dir.path()).unwrap_or_else(|e| panic!("{}", e.er_report()));
+        let meta = CorpusMetadata::load(dir.path())?;
         assert_eq!(
             meta.classify("h5policy/tests/valid/ok.h5"),
             FixtureClass::Valid
@@ -189,5 +192,7 @@ mod tests {
             FixtureClass::Other
         );
         assert_eq!(meta.classify("examples/file.h5"), FixtureClass::Valid);
+
+        Ok(())
     }
 }

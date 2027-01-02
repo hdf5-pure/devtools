@@ -1,37 +1,27 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use er::{Er, ErContextExt as _, ErResult};
+use er::{
+    Er, ErContextExt as _, ErErrorContextExt as _, ErResult, ErResultExt as _, ErTree, er_all,
+    er_bail, er_new,
+};
 
 use crate::config::CorpusConfig;
-use crate::manifest::{
-    self, Manifest, NativeManifestReport, ProbeOutput, ProbeReport, SCHEMA_VERSION,
-};
-use crate::process::{self, ProbeExec, ProcessBounds};
+use crate::manifest::{self, Manifest, ProbeOutput, ProbeReport, SCHEMA_VERSION};
+use crate::process::{self, ProcessBounds, RunBoundedError};
 use crate::yaml::{CorpusMetadata, FixtureClass};
 
-#[derive(Clone, Eq, Er, PartialEq)]
-pub enum SweepError {
-    Config { path: PathBuf },
-    Metadata { path: PathBuf },
-    Discover { path: PathBuf },
-    RunProbe { path: PathBuf },
-    WriteOutput,
-    EmptyCorpus { path: PathBuf },
+#[derive(Er)]
+pub enum OracleError {
+    Crash,
+    Reject,
 }
 
 pub trait ManifestOracle {
-    fn probe_manifest(&self, path: &Path) -> OracleOutcome;
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OracleOutcome {
-    Ok(Manifest),
-    Error(String),
-    Crashed(String),
+    fn probe_manifest(&self, path: &Path) -> ErResult<Manifest, OracleError>;
 }
 
 pub struct SubprocessOracle {
@@ -51,22 +41,13 @@ impl SubprocessOracle {
 }
 
 impl ManifestOracle for SubprocessOracle {
-    fn probe_manifest(&self, path: &Path) -> OracleOutcome {
+    fn probe_manifest(&self, path: &Path) -> ErResult<Manifest, OracleError> {
         let mut args = self.prefix_args.clone();
         args.push(path.as_os_str().to_owned());
-        let exec = match process::run_bounded_command(&self.program, &args, self.bounds) {
-            Ok(exec) => exec,
-            Err(err) => return OracleOutcome::Crashed(err.er_report()),
-        };
-        let raw = match exec.into_result() {
-            Ok(raw) => raw,
-            Err(msg) => return OracleOutcome::Crashed(msg),
-        };
-        match serde_json::from_slice::<NativeManifestReport>(&raw) {
-            Ok(NativeManifestReport::Ok(manifest)) => OracleOutcome::Ok(manifest),
-            Ok(NativeManifestReport::Error(msg)) => OracleOutcome::Error(msg),
-            Err(err) => OracleOutcome::Crashed(format!("malformed native manifest JSON: {err}")),
-        }
+
+        let manifest: Result<Manifest, String> =
+            process::run_bounded_json(&self.program, &args, self.bounds).er(OracleError::crash)?;
+        manifest.er(OracleError::reject)
     }
 }
 
@@ -111,10 +92,17 @@ impl SweepSummary {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SweepReport {
-    pub summary: SweepSummary,
-    pub failures: Vec<String>,
+#[derive(Er)]
+pub struct FixtureError {
+    pub path: String,
+    pub msg: &'static str,
+    pub expectation: Option<String>,
+}
+
+#[derive(Er)]
+pub struct SweepError {
+    pub work_dir: PathBuf,
+    pub msg: &'static str,
 }
 
 pub fn run_sweep(
@@ -122,50 +110,53 @@ pub fn run_sweep(
     config_path: &Path,
     probe_bin: &Path,
     oracle: Option<&dyn ManifestOracle>,
-) -> ErResult<SweepReport, SweepError> {
-    let config = CorpusConfig::load(config_path).er(|| SweepError::config(config_path))?;
-    let meta = CorpusMetadata::load(work_dir).er(|| SweepError::metadata(work_dir))?;
-    let files = discover_h5_files(work_dir)?;
+) -> ErResult<(), SweepError> {
+    let e = |msg| (work_dir, msg);
+
+    let config = CorpusConfig::load(config_path).er(e("load config"))?;
+    let meta = CorpusMetadata::load(work_dir).er(e("load expectations"))?;
+    let files = discover_h5_files(work_dir).er(e("list corpus"))?;
     if files.is_empty() {
-        return Err(SweepError::empty_corpus(work_dir).into());
+        er_bail!(e("no .h5 files"));
     }
 
     let bounds = ProcessBounds {
         timeout_seconds: config.corpus.timeout_seconds,
         virtual_memory_kib: config.corpus.virtual_memory_kib,
     };
+
     let mut summary = SweepSummary {
         total: files.len(),
         ..SweepSummary::default()
     };
-    let mut failures = Vec::new();
 
+    let mut failures = Vec::new();
     for (rel, abs) in &files {
+        let failure = |msg| FixtureError::new(rel, msg, meta.format_diagnostic(rel));
+
         let class = meta.classify(rel);
+        let ignored = config.ignore.contains_key(rel);
         let with_manifest = class == FixtureClass::Valid && oracle.is_some();
-        let report = match run_probe(probe_bin, abs, bounds, with_manifest)? {
+
+        let report = match run_probe(probe_bin, abs, bounds, with_manifest) {
             Ok(report) => report,
-            Err(err) => {
-                if config.ignore.contains_key(rel) {
-                    summary.ignored += 1;
-                } else {
-                    summary.checked += 1;
-                    failures.push(format_failure(&meta, rel, &err));
+            Err(error) => {
+                match error.top {
+                    RunProbeError::Launch { .. } => er_bail!(error.er(e("run probe")), failures),
+                    RunProbeError::File if ignored => summary.ignored += 1,
+                    RunProbeError::File => failures.push(er_new!(failure("probe failed"), error)),
                 }
                 continue;
             }
         };
-        summary.checked += 1;
-        if config.ignore.contains_key(rel) {
-            failures.push(format_failure(
-                &meta,
-                rel,
-                "stale [[ignore]]: probe exited cleanly",
-            ));
+
+        if ignored {
+            failures.push(er_new!(failure("stale [[ignore]], probe succeeded")));
         }
 
         let expected_err = config.expected_error.contains_key(rel);
-        match report {
+
+        let (detail, msg) = match report {
             ProbeReport::Ok { manifest, .. } => {
                 summary.ok += 1;
                 if class == FixtureClass::Corrupt {
@@ -176,58 +167,56 @@ pub fn run_sweep(
                 }
                 summary.valid_ok += 1;
                 if expected_err {
-                    failures.push(format_failure(
-                        &meta,
-                        rel,
-                        "stale [[expected_error]]: valid fixture returned ok",
-                    ));
+                    failures.push(er_new!(failure("stale [[expected_error]], file accepted")));
                 }
-                if let Some(oracle_fn) = oracle {
+
+                if let Some(oracle) = oracle {
                     summary.diff_checked += 1;
-                    match manifest {
-                        Some(pure) => {
-                            if let Some(msg) =
-                                diff_against_oracle(&pure, abs, oracle_fn, &meta, rel)
-                            {
-                                failures.push(msg);
-                            }
-                        }
-                        None => failures.push(format_failure(
-                            &meta,
-                            rel,
-                            "probe omitted manifest under --manifest",
-                        )),
+                    if let Err(error) = check_manifest(manifest.as_ref(), abs, oracle) {
+                        failures.push(er_new!(failure("compare with libhdf5"), error));
                     }
                 }
+                continue;
             }
-            ProbeReport::OpenError(ref msg) | ProbeReport::WalkError(ref msg) => {
-                if matches!(report, ProbeReport::OpenError(_)) {
-                    summary.err_open += 1;
-                } else {
-                    summary.err_walk += 1;
-                }
-                match class {
-                    FixtureClass::Valid if expected_err => summary.expected_error += 1,
-                    FixtureClass::Valid => {
-                        let detail = format!("valid fixture returned {}: {msg}", report.tag());
-                        failures.push(format_failure(&meta, rel, &detail));
-                    }
-                    FixtureClass::Corrupt => summary.corrupt_rejected += 1,
-                    FixtureClass::Other => {}
-                }
+            ProbeReport::OpenError(msg) => {
+                summary.err_open += 1;
+                ("open failed on valid file", msg)
             }
+            ProbeReport::WalkError(msg) => {
+                summary.err_walk += 1;
+                ("walk failed on valid file", msg)
+            }
+        };
+
+        match class {
+            FixtureClass::Valid if expected_err => summary.expected_error += 1,
+            FixtureClass::Valid => failures.push(er_new!(failure(detail), msg)),
+            FixtureClass::Corrupt => summary.corrupt_rejected += 1,
+            FixtureClass::Other => {}
         }
     }
 
     check_stale_entries(&config, &meta, &files, &mut failures);
+    summary.checked = summary.total - summary.ignored;
+    summary.failed = failures.len() + usize::from(summary.checked == 0);
+
+    let written = writeln!(io::stdout().lock(), "{}", summary.format_line());
     if summary.checked == 0 {
-        failures.push(format!(
-            "no .h5 files checked (all {} ignored)",
-            summary.total
-        ));
+        let error = er_new!(e("all files ignored"), written);
+        er_bail!(error, failures);
     }
-    summary.failed = failures.len();
-    Ok(SweepReport { summary, failures })
+    if let Err(error) = written {
+        er_bail!(error.er(e("write summary")), failures);
+    }
+
+    er_all!(e("corpus checks failed"), failures)?;
+
+    Ok(())
+}
+
+#[derive(Er)]
+pub struct CompareError {
+    pub msg: &'static str,
 }
 
 pub fn compare_file(
@@ -237,10 +226,11 @@ pub fn compare_file(
     bounds: ProcessBounds,
     oracle: &dyn ManifestOracle,
     out: &mut dyn Write,
-) -> ErResult<bool, SweepError> {
+) -> ErResult<bool, CompareError> {
     emit(out, &format!("file: {}", file.display()))?;
+
     if let Some(root) = work_dir.filter(|p| p.exists()) {
-        let meta = CorpusMetadata::load(root).er(|| SweepError::metadata(root))?;
+        let meta = CorpusMetadata::load(root).er("load expectations")?;
         if let Ok(rel) = relative_posix_path(root, file) {
             emit(
                 out,
@@ -254,13 +244,8 @@ pub fn compare_file(
             }
         }
     }
-    let report = match run_probe(probe_bin, file, bounds, true)? {
-        Ok(report) => report,
-        Err(err) => {
-            emit(out, &format!("probe: failed ({err})"))?;
-            return Ok(false);
-        }
-    };
+
+    let report = run_probe(probe_bin, file, bounds, true).er("probe failed")?;
     let pure_manifest = match &report {
         ProbeReport::Ok { summary, manifest } => {
             emit(
@@ -274,17 +259,18 @@ pub fn compare_file(
                     summary.truncated
                 ),
             )?;
-            manifest.as_ref()
+            Some(manifest.as_ref().er("probe omitted manifest")?)
         }
         ProbeReport::OpenError(msg) | ProbeReport::WalkError(msg) => {
             emit(out, &format!("probe: {} ({msg})", report.tag()))?;
             None
         }
     };
-    out.flush().er(|| SweepError::WriteOutput)?;
+
+    out.flush().er("write output")?;
 
     let ok = match (pure_manifest, oracle.probe_manifest(file)) {
-        (Some(pure), OracleOutcome::Ok(reference)) => {
+        (Some(pure), Ok(reference)) => {
             let diffs = manifest::diff_manifests(pure, &reference);
             if diffs.is_empty() {
                 emit(out, "differential: match")?;
@@ -300,28 +286,44 @@ pub fn compare_file(
                 false
             }
         }
-        (Some(_), OracleOutcome::Error(err)) => {
-            emit(out, &format!("differential: pure ok, oracle err ({err})"))?;
-            false
-        }
-        (None, OracleOutcome::Ok(_)) => {
+        (None, Ok(_)) => {
             emit(out, "differential: pure err, oracle ok")?;
             false
         }
-        (None, OracleOutcome::Error(err)) => {
-            emit(out, &format!("differential: both err (oracle: {err})"))?;
-            true
-        }
-        (_, OracleOutcome::Crashed(err)) => {
-            emit(out, &format!("oracle: crashed ({err})"))?;
-            false
-        }
+        (pure, Err(error)) => match (&error.top, pure) {
+            (OracleError::Crash, _) => er_bail!("run libhdf5 oracle", error),
+            (OracleError::Reject, Some(_)) => {
+                er_bail!("probe accepted, libhdf5 rejected", error)
+            }
+            (OracleError::Reject, None) => {
+                let line = format!("differential: both err\n{}", error.er_report());
+                if let Err(write) = emit(out, &line) {
+                    er_bail!(write, error);
+                }
+
+                true
+            }
+        },
     };
+
     Ok(ok)
 }
 
-fn emit(out: &mut dyn Write, line: &str) -> ErResult<(), SweepError> {
-    writeln!(out, "{line}").er(|| SweepError::WriteOutput)
+fn emit(out: &mut dyn Write, line: &str) -> ErResult<(), CompareError> {
+    writeln!(out, "{line}").er("write output")
+}
+
+#[derive(Er)]
+pub struct SchemaVersionError {
+    pub probe: PathBuf,
+    pub found: u32,
+    pub expected: u32,
+}
+
+#[derive(Er)]
+pub enum RunProbeError {
+    File,
+    Launch { file: PathBuf },
 }
 
 fn run_probe(
@@ -329,126 +331,113 @@ fn run_probe(
     file: &Path,
     bounds: ProcessBounds,
     with_manifest: bool,
-) -> ErResult<Result<ProbeReport, String>, SweepError> {
+) -> ErResult<ProbeReport, RunProbeError> {
     let mut args: Vec<&OsStr> = Vec::with_capacity(3);
     if with_manifest {
         args.push(OsStr::new("--manifest"));
     }
+
     args.push(OsStr::new("--"));
     args.push(file.as_os_str());
-    let exec = process::run_bounded_command(probe_bin, &args, bounds)
-        .er(|| SweepError::run_probe(probe_bin))?;
-    let raw = match exec {
-        ProbeExec::Output(bytes) => bytes,
-        other => return Ok(Err(other.into_result().unwrap_err())),
-    };
-    let output: ProbeOutput = match serde_json::from_slice(&raw) {
-        Ok(out) => out,
-        Err(err) => return Ok(Err(format!("malformed probe JSON: {err}"))),
-    };
+
+    let output: ProbeOutput =
+        process::run_bounded_json(probe_bin, &args, bounds).er_with(|err| match err {
+            RunBoundedError::Fail { .. }
+            | RunBoundedError::Json { .. }
+            | RunBoundedError::Timeout { .. } => RunProbeError::File,
+            RunBoundedError::Spawn { .. } | RunBoundedError::Wait { .. } => {
+                RunProbeError::launch(file)
+            }
+        })?;
+
     if output.schema_version != SCHEMA_VERSION {
-        return Ok(Err(format!(
-            "probe schema_version {} != expected {SCHEMA_VERSION}",
-            output.schema_version
-        )));
+        er_bail!(
+            RunProbeError::File,
+            SchemaVersionError::new(probe_bin, output.schema_version, SCHEMA_VERSION)
+        );
     }
-    Ok(Ok(output.report))
+
+    Ok(output.report)
 }
 
-fn diff_against_oracle(
-    pure: &Manifest,
-    abs: &Path,
+#[derive(Er)]
+pub struct CheckManifestError {
+    pub msg: &'static str,
+}
+
+fn check_manifest(
+    pure: Option<&Manifest>,
+    file: &Path,
     oracle: &dyn ManifestOracle,
-    meta: &CorpusMetadata,
-    rel: &str,
-) -> Option<String> {
-    match oracle.probe_manifest(abs) {
-        OracleOutcome::Ok(reference) => {
-            let diffs = manifest::diff_manifests(pure, &reference);
-            if diffs.is_empty() {
-                None
-            } else {
-                Some(format_failure(
-                    meta,
-                    rel,
-                    &format!("differential mismatch: {}", diffs.join("; ")),
-                ))
-            }
-        }
-        OracleOutcome::Error(err) => Some(format_failure(
-            meta,
-            rel,
-            &format!("differential oracle error: {err}"),
-        )),
-        OracleOutcome::Crashed(err) => Some(format_failure(
-            meta,
-            rel,
-            &format!("differential oracle crashed: {err}"),
-        )),
-    }
+) -> ErResult<(), CheckManifestError> {
+    let pure = pure.er("probe omitted manifest")?;
+    let reference = oracle.probe_manifest(file).er("collect native manifest")?;
+    let differences = manifest::diff_manifests(pure, &reference);
+    er_all!("differential mismatch", differences)?;
+
+    Ok(())
 }
 
 fn check_stale_entries(
     config: &CorpusConfig,
     meta: &CorpusMetadata,
     files: &BTreeMap<String, PathBuf>,
-    failures: &mut Vec<String>,
+    failures: &mut Vec<ErTree<FixtureError>>,
 ) {
+    let failure = |rel: &str, msg| FixtureError::new(rel, msg, meta.format_diagnostic(rel));
+
     for rel in config.ignore.keys() {
         if !files.contains_key(rel) {
-            failures.push(format_failure(
-                meta,
-                rel,
-                "stale [[ignore]]: file not found in corpus",
-            ));
+            failures.push(er_new!(failure(rel, "[[ignore]] file missing")));
         }
     }
+
     for rel in config.expected_error.keys() {
         if !files.contains_key(rel) {
-            failures.push(format_failure(
-                meta,
-                rel,
-                "stale [[expected_error]]: file not found in corpus",
-            ));
+            failures.push(er_new!(failure(rel, "[[expected_error]] file missing")));
         } else if meta.classify(rel) != FixtureClass::Valid {
-            failures.push(format_failure(
-                meta,
+            failures.push(er_new!(failure(
                 rel,
-                "stale [[expected_error]]: fixture is not classified as valid",
-            ));
+                "[[expected_error]] requires a valid file"
+            )));
         }
     }
 }
 
-fn format_failure(meta: &CorpusMetadata, rel: &str, detail: &str) -> String {
-    match meta.format_diagnostic(rel) {
-        Some(diag) => format!("{rel}: {detail} [{diag}]"),
-        None => format!("{rel}: {detail}"),
-    }
+#[derive(Er)]
+pub struct DiscoverError {
+    pub path: PathBuf,
 }
 
-pub fn discover_h5_files(work_dir: &Path) -> ErResult<BTreeMap<String, PathBuf>, SweepError> {
+pub fn discover_h5_files(work_dir: &Path) -> ErResult<BTreeMap<String, PathBuf>, DiscoverError> {
     let mut found = BTreeMap::new();
     let mut stack = vec![work_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).er(|| SweepError::discover(&dir))? {
-            let entry = entry.er(|| SweepError::discover(&dir))?;
+        for entry in fs::read_dir(&dir).er(&dir)? {
+            let entry = entry.er(&dir)?;
             let path = entry.path();
-            let ft = entry.file_type().er(|| SweepError::discover(&path))?;
+            let ft = entry.file_type().er(&path)?;
             if ft.is_dir() {
                 stack.push(path);
             } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
                 && path.extension().and_then(OsStr::to_str) == Some("h5")
             {
-                let rel = relative_posix_path(work_dir, &path)?;
+                let rel = relative_posix_path(work_dir, &path).er(&path)?;
                 found.insert(rel, path);
             }
         }
     }
+
     Ok(found)
 }
 
-fn relative_posix_path(base: &Path, path: &Path) -> ErResult<String, SweepError> {
-    let rel = path.strip_prefix(base).er(|| SweepError::discover(path))?;
+#[derive(Er)]
+pub struct RelativePathError {
+    pub base: PathBuf,
+    pub path: PathBuf,
+}
+
+fn relative_posix_path(base: &Path, path: &Path) -> ErResult<String, RelativePathError> {
+    let rel = path.strip_prefix(base).er((base, path))?;
     Ok(rel.to_string_lossy().replace('\\', "/"))
 }

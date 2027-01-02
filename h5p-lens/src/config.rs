@@ -2,15 +2,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use er::{Er, ErContextExt as _, ErResult};
+use er::{Er, ErContextExt as _, ErResult, er_all};
 use serde::Deserialize;
-
-#[derive(Clone, Eq, Er, PartialEq)]
-pub enum ConfigError {
-    Read { path: PathBuf },
-    Parse { path: PathBuf },
-    Invalid { detail: String },
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CorpusConfig {
@@ -50,26 +43,56 @@ struct RawConfig {
     expected_error: Vec<PathEntry>,
 }
 
+#[derive(Er)]
+pub struct LoadConfigError {
+    pub path: PathBuf,
+}
+
+#[derive(Er)]
+pub struct ParseConfigError;
+
 impl CorpusConfig {
-    pub fn load(path: &Path) -> ErResult<Self, ConfigError> {
-        let text = fs::read_to_string(path).er(|| ConfigError::read(path))?;
-        Self::parse(&text, path)
+    pub fn load(path: &Path) -> ErResult<Self, LoadConfigError> {
+        let text = fs::read_to_string(path).er(path)?;
+        Self::parse(&text).er(path)
     }
 
-    pub fn parse(text: &str, path: &Path) -> ErResult<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(text).er(|| ConfigError::parse(path))?;
-        validate_settings(&raw.corpus)?;
+    pub fn parse(text: &str) -> ErResult<Self, ParseConfigError> {
+        let raw: RawConfig = toml::from_str(text).er(())?;
+        let ((), ignore, expected_error) = er_all!(
+            (),
+            [
+                validate_settings(&raw.corpus),
+                index_entries("ignore", raw.ignore),
+                index_entries("expected_error", raw.expected_error),
+            ]
+        )?;
+
         Ok(Self {
             corpus: raw.corpus,
-            ignore: index_entries("ignore", raw.ignore)?,
-            expected_error: index_entries("expected_error", raw.expected_error)?,
+            ignore,
+            expected_error,
         })
     }
 }
 
-fn validate_settings(s: &CorpusSettings) -> ErResult<(), ConfigError> {
+#[derive(Er)]
+pub enum SettingError {
+    Empty(&'static str),
+    Zero(&'static str),
+    InvalidCommit {
+        value: String,
+        expected: &'static str,
+    },
+}
+
+#[derive(Er)]
+pub struct ValidateSettingsError;
+
+fn validate_settings(s: &CorpusSettings) -> ErResult<(), ValidateSettingsError> {
+    let mut errors = Vec::new();
     if s.repository.trim().is_empty() {
-        return Err(ConfigError::invalid("corpus.repository must be non-empty").into());
+        errors.push(SettingError::empty("corpus.repository"));
     }
     if s.commit.len() != 40
         || !s
@@ -77,45 +100,67 @@ fn validate_settings(s: &CorpusSettings) -> ErResult<(), ConfigError> {
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err(ConfigError::invalid(format!(
-            "corpus.commit must be a 40-char lowercase hex SHA, got {:?}",
-            s.commit
-        ))
-        .into());
+        errors.push(SettingError::invalid_commit(
+            &s.commit,
+            "40 lowercase hex digits",
+        ));
     }
     if s.h5py_version.trim().is_empty() {
-        return Err(ConfigError::invalid("corpus.h5py_version must be non-empty").into());
+        errors.push(SettingError::empty("corpus.h5py_version"));
     }
     if s.timeout_seconds == 0 {
-        return Err(ConfigError::invalid("corpus.timeout_seconds must be > 0").into());
+        errors.push(SettingError::zero("corpus.timeout_seconds"));
     }
     if s.virtual_memory_kib == 0 {
-        return Err(ConfigError::invalid("corpus.virtual_memory_kib must be > 0").into());
+        errors.push(SettingError::zero("corpus.virtual_memory_kib"));
     }
+
+    er_all!((), errors)?;
+
     Ok(())
 }
 
+#[derive(Er)]
+pub struct EntryError {
+    pub entry: usize,
+    pub path: String,
+    pub msg: &'static str,
+}
+
+#[derive(Er)]
+pub struct IndexEntriesError {
+    pub section: &'static str,
+}
+
 fn index_entries(
-    section: &str,
+    section: &'static str,
     entries: Vec<PathEntry>,
-) -> ErResult<BTreeMap<String, PathEntry>, ConfigError> {
+) -> ErResult<BTreeMap<String, PathEntry>, IndexEntriesError> {
     let mut map = BTreeMap::new();
-    for entry in entries {
-        if entry.path.trim().is_empty() || entry.reason.trim().is_empty() {
-            return Err(ConfigError::invalid(format!(
-                "[[{section}]] entry requires non-empty path and reason"
-            ))
-            .into());
+    let mut errors = Vec::new();
+    for (index, entry) in entries.into_iter().enumerate() {
+        let number = index + 1;
+        if entry.reason.trim().is_empty() {
+            errors.push(EntryError::new(number, &entry.path, "empty reason"));
         }
-        if map.insert(entry.path.clone(), entry).is_some() {
-            return Err(ConfigError::invalid(format!("duplicate [[{section}]] path")).into());
+        if entry.path.trim().is_empty() {
+            errors.push(EntryError::new(number, entry.path, "empty path"));
+        } else if map.contains_key(&entry.path) {
+            errors.push(EntryError::new(number, entry.path, "duplicate path"));
+        } else {
+            map.insert(entry.path.clone(), entry);
         }
     }
+
+    er_all!(section, errors)?;
+
     Ok(map)
 }
 
 #[cfg(test)]
 mod tests {
+    use er::{ErTest, er_assert_err};
+
     use super::*;
 
     const SAMPLE: &str = r#"
@@ -135,16 +180,20 @@ reason = "virtual datasets not supported"
 "#;
 
     #[test]
-    fn parses_valid_config_and_rejects_bad_commit() {
-        let path = Path::new("h5lens.toml");
-        let cfg = CorpusConfig::parse(SAMPLE, path).unwrap_or_else(|e| panic!("{}", e.er_report()));
+    fn parses_config_and_reports_bad_settings() -> ErTest {
+        let cfg = CorpusConfig::parse(SAMPLE)?;
         assert_eq!(cfg.corpus.timeout_seconds, 5);
         assert!(
             cfg.expected_error
                 .contains_key("h5policy/tests/valid/vds.h5")
         );
 
-        let bad = SAMPLE.replace("bd0ef6a1fa77c72c530043492f606a298e838e8a", "not-a-sha");
-        assert!(CorpusConfig::parse(&bad, path).is_err());
+        let bad = SAMPLE
+            .replace("bd0ef6a1fa77c72c530043492f606a298e838e8a", "not-a-sha")
+            .replace("timeout_seconds = 5", "timeout_seconds = 0");
+        let error = er_assert_err!(CorpusConfig::parse(&bad));
+        assert_eq!(error.er_find_all::<SettingError>().count(), 2);
+
+        Ok(())
     }
 }
