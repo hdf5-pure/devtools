@@ -5,25 +5,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use er::{Er, ErContextExt as _, ErResult};
+use er::{Er, ErContextExt as _, ErResult, ErResultSaveExt as _, er_bail};
 
 use crate::config::{CorpusConfig, CorpusSettings};
+use crate::process;
 
 const DEFAULT_PYTHON_VERSION: &str = "3.13";
 const DEFAULT_NUMPY_VERSION: &str = "2.6.0";
 const DEFAULT_PYYAML_VERSION: &str = "6.0.3";
 const STAMP_FILE: &str = ".h5lens-corpus-stamp";
 
-#[derive(Clone, Eq, Er, PartialEq)]
-pub enum CorpusError {
-    Config { path: PathBuf },
-    Io { path: PathBuf },
-    NotFound { path: PathBuf },
-    CommandFailed { command: String },
-    WorkDirNotGit { path: PathBuf },
+#[derive(Er)]
+pub struct FileNotFoundError {
+    pub file: PathBuf,
 }
 
-pub fn resolve_file(work_dir: &Path, file: &Path) -> ErResult<PathBuf, CorpusError> {
+pub fn resolve_file(work_dir: &Path, file: &Path) -> ErResult<PathBuf, FileNotFoundError> {
     for candidate in [
         file.to_path_buf(),
         work_dir.join(file),
@@ -33,53 +30,60 @@ pub fn resolve_file(work_dir: &Path, file: &Path) -> ErResult<PathBuf, CorpusErr
             return Ok(candidate);
         }
     }
-    Err(CorpusError::not_found(file).into())
+
+    er_bail!(file);
 }
 
-pub fn fetch_corpus(work_dir: &Path, config_path: &Path, clean: bool) -> ErResult<(), CorpusError> {
-    let config = CorpusConfig::load(config_path).er(|| CorpusError::config(config_path))?;
+#[derive(Er)]
+pub struct FetchCorpusError {
+    pub work_dir: PathBuf,
+    pub msg: &'static str,
+}
+
+pub fn fetch_corpus(
+    work_dir: &Path,
+    config_path: &Path,
+    clean: bool,
+) -> ErResult<(), FetchCorpusError> {
+    let e = |msg| (work_dir, msg);
+
+    let config = CorpusConfig::load(config_path).er(e("load config"))?;
     let repo = &config.corpus.repository;
     let commit = &config.corpus.commit;
 
     if work_dir.join(".git").is_dir() {
-        let head = Command::new("git")
-            .args(["-C", &work_dir.to_string_lossy(), "rev-parse", "HEAD"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_owned());
-
+        let head = git_head(work_dir).er(e("read HEAD"))?;
         if head.as_deref() != Some(commit.as_str()) {
-            let _ = Command::new("git")
-                .args([
-                    "-C",
-                    &work_dir.to_string_lossy(),
-                    "remote",
-                    "set-url",
-                    "origin",
-                    repo,
-                ])
-                .output();
-            run_git(work_dir, &["fetch", "--depth", "1", "origin", commit])?;
-            run_git(work_dir, &["checkout", "--detach", "--force", "FETCH_HEAD"])?;
+            run_git(work_dir, &["remote", "set-url", "origin", repo]).er(e("update remote"))?;
+            run_git(work_dir, &["fetch", "--depth", "1", "origin", commit])
+                .er(e("fetch pinned commit"))?;
+            run_git(work_dir, &["checkout", "--detach", "--force", "FETCH_HEAD"])
+                .er(e("checkout pinned commit"))?;
         }
+
         if clean {
-            run_git(work_dir, &["reset", "--hard", commit])?;
-            run_git(work_dir, &["clean", "-fdx"])?;
+            run_git(work_dir, &["reset", "--hard", commit]).er(e("clean checkout"))?;
+            run_git(work_dir, &["clean", "-fdx"]).er(e("clean checkout"))?;
         }
+
         return Ok(());
     }
 
     if work_dir.exists() {
-        return Err(CorpusError::work_dir_not_git(work_dir).into());
+        er_bail!(e("not a Git checkout"));
     }
-    fs::create_dir_all(work_dir).er(|| CorpusError::io(work_dir))?;
-    run_git(work_dir, &["init", "-q"])?;
-    run_git(work_dir, &["remote", "add", "origin", repo])?;
-    run_git(work_dir, &["fetch", "--depth", "1", "origin", commit])?;
-    run_git(work_dir, &["checkout", "--detach", "FETCH_HEAD"])?;
-    Ok(())
+
+    fs::create_dir_all(work_dir).er(e("create directory"))?;
+    run_git(work_dir, &["init", "-q"]).er(e("create repository"))?;
+    run_git(work_dir, &["remote", "add", "origin", repo]).er(e("add remote"))?;
+    run_git(work_dir, &["fetch", "--depth", "1", "origin", commit]).er(e("fetch pinned commit"))?;
+    run_git(work_dir, &["checkout", "--detach", "FETCH_HEAD"]).er(e("checkout pinned commit"))
+}
+
+#[derive(Er)]
+pub struct GenerateCorpusError {
+    pub work_dir: PathBuf,
+    pub msg: &'static str,
 }
 
 pub fn generate_corpus(
@@ -87,9 +91,11 @@ pub fn generate_corpus(
     config_path: &Path,
     hdf5_bindir: Option<&Path>,
     force: bool,
-) -> ErResult<(), CorpusError> {
-    fetch_corpus(work_dir, config_path, false)?;
-    let config = CorpusConfig::load(config_path).er(|| CorpusError::config(config_path))?;
+) -> ErResult<(), GenerateCorpusError> {
+    let e = |msg| (work_dir, msg);
+
+    fetch_corpus(work_dir, config_path, false).er(e("fetch corpus"))?;
+    let config = CorpusConfig::load(config_path).er(e("load config"))?;
     let stamp = corpus_stamp(&config.corpus, hdf5_bindir);
     let stamp_path = work_dir.join(STAMP_FILE);
     if !force
@@ -144,25 +150,23 @@ pub fn generate_corpus(
         cmd.env("PATH", path);
     }
 
-    let status = cmd
-        .status()
-        .er(|| CorpusError::command_failed("uv run h5policy-gencorpus"))?;
-    if !status.success() {
-        return Err(CorpusError::command_failed(format!(
-            "h5policy-gencorpus exited with {status}"
-        ))
-        .into());
-    }
-    fs::write(&stamp_path, stamp).er(|| CorpusError::io(&stamp_path))?;
-    Ok(())
+    run_status(&mut cmd).er(e("generate corpus"))?;
+    fs::write(&stamp_path, stamp).er(e("write stamp"))
 }
 
-pub fn format_info(work_dir: &Path, query: &str) -> ErResult<String, CorpusError> {
+#[derive(Er)]
+pub struct FormatInfoError {
+    pub query: String,
+    pub msg: &'static str,
+}
+
+pub fn format_info(work_dir: &Path, query: &str) -> ErResult<String, FormatInfoError> {
     let q = query.trim_start_matches("h5policy/tests/");
     let mut out = String::new();
     let mut keys = BTreeSet::from([q.to_owned()]);
 
-    let expected = matching_yaml_files(&work_dir.join("h5policy/tests/expected"), q)?;
+    let expected = matching_yaml_files(&work_dir.join("h5policy/tests/expected"), q)
+        .er((query, "read expectations"))?;
     if !expected.is_empty() {
         out.push_str("=== Expected (h5policy/tests/expected) ===\n");
         for (name, content) in &expected {
@@ -176,7 +180,8 @@ pub fn format_info(work_dir: &Path, query: &str) -> ErResult<String, CorpusError
         }
     }
 
-    let cases = matching_yaml_files(&work_dir.join("registry/cases"), q)?;
+    let cases =
+        matching_yaml_files(&work_dir.join("registry/cases"), q).er((query, "read cases"))?;
     if !cases.is_empty() {
         out.push_str("=== Cases (registry/cases) ===\n");
         for (name, content) in &cases {
@@ -188,7 +193,8 @@ pub fn format_info(work_dir: &Path, query: &str) -> ErResult<String, CorpusError
     }
 
     let evidence_path = work_dir.join("registry/libhdf5-evidence.yml");
-    if let Ok(text) = fs::read_to_string(&evidence_path) {
+    if evidence_path.is_file() {
+        let text = fs::read_to_string(&evidence_path).er((query, "read evidence"))?;
         let hits: Vec<&str> = text
             .lines()
             .filter(|line| keys.iter().any(|k| line.contains(k.as_str())))
@@ -203,16 +209,23 @@ pub fn format_info(work_dir: &Path, query: &str) -> ErResult<String, CorpusError
     }
 
     if out.is_empty() {
-        return Err(CorpusError::not_found(Path::new(query)).into());
+        er_bail!((query, "nothing matches"));
     }
+
     Ok(out)
 }
 
-pub fn ensure_checkout(work_dir: &Path, config_path: &Path) -> ErResult<(), CorpusError> {
+pub fn ensure_checkout(work_dir: &Path, config_path: &Path) -> ErResult<(), FetchCorpusError> {
     if !work_dir.join("h5policy").is_dir() {
         fetch_corpus(work_dir, config_path, false)?;
     }
+
     Ok(())
+}
+
+#[derive(Er)]
+pub struct RunMarkersError {
+    pub file: PathBuf,
 }
 
 pub fn run_markers(
@@ -220,9 +233,9 @@ pub fn run_markers(
     config_path: &Path,
     file: &Path,
     args: &[OsString],
-) -> ErResult<i32, CorpusError> {
-    ensure_checkout(work_dir, config_path)?;
-    let resolved = resolve_file(work_dir, file)?;
+) -> ErResult<i32, RunMarkersError> {
+    ensure_checkout(work_dir, config_path).er(file)?;
+    let resolved = resolve_file(work_dir, file).er(file)?;
     let bin = work_dir.join("build/h5markers");
     if !bin.is_file() {
         run_status(
@@ -231,17 +244,24 @@ pub fn run_markers(
                 .arg(work_dir)
                 .arg("-B")
                 .arg(work_dir.join("build")),
-            "cmake configure h5markers",
-        )?;
+        )
+        .er(file)?;
+
         run_status(
             Command::new("cmake")
                 .arg("--build")
                 .arg(work_dir.join("build"))
                 .args(["--target", "h5markers", "--parallel"]),
-            "cmake build h5markers",
-        )?;
+        )
+        .er(file)?;
     }
-    run_passthrough(Command::new(&bin).args(args).arg(resolved), "h5markers")
+
+    run_passthrough(Command::new(&bin).args(args).arg(resolved)).er(file)
+}
+
+#[derive(Er)]
+pub struct RunPolicyError {
+    pub file: PathBuf,
 }
 
 pub fn run_policy(
@@ -249,9 +269,9 @@ pub fn run_policy(
     config_path: &Path,
     file: &Path,
     args: &[OsString],
-) -> ErResult<i32, CorpusError> {
-    ensure_checkout(work_dir, config_path)?;
-    let resolved = resolve_file(work_dir, file)?;
+) -> ErResult<i32, RunPolicyError> {
+    ensure_checkout(work_dir, config_path).er(file)?;
+    let resolved = resolve_file(work_dir, file).er(file)?;
     let has_profile = args.iter().any(|a| {
         let s = a.to_string_lossy();
         s == "--profile" || s.starts_with("--profile=")
@@ -260,8 +280,14 @@ pub fn run_policy(
     if !has_profile {
         cmd.args(["--profile", "untrusted-strict"]);
     }
+
     cmd.args(args).arg(resolved);
-    run_passthrough(&mut cmd, "h5policy")
+    run_passthrough(&mut cmd).er(file)
+}
+
+#[derive(Er)]
+pub struct RunExplainError {
+    pub file: PathBuf,
 }
 
 pub fn run_explain(
@@ -269,12 +295,17 @@ pub fn run_explain(
     config_path: &Path,
     file: &Path,
     args: &[OsString],
-) -> ErResult<i32, CorpusError> {
-    ensure_checkout(work_dir, config_path)?;
-    let resolved = resolve_file(work_dir, file)?;
+) -> ErResult<i32, RunExplainError> {
+    ensure_checkout(work_dir, config_path).er(file)?;
+    let resolved = resolve_file(work_dir, file).er(file)?;
     let mut cmd = Command::new(work_dir.join("tools/h5explain"));
     cmd.args(args).arg(resolved);
-    run_passthrough(&mut cmd, "h5explain")
+    run_passthrough(&mut cmd).er(file)
+}
+
+#[derive(Er)]
+pub struct RunLibhdf5ProbeError {
+    pub file: PathBuf,
 }
 
 pub fn run_libhdf5_probe(
@@ -283,24 +314,29 @@ pub fn run_libhdf5_probe(
     file: &Path,
     hdf5_bindir: Option<&Path>,
     args: &[OsString],
-) -> ErResult<i32, CorpusError> {
-    ensure_checkout(work_dir, config_path)?;
-    let resolved = resolve_file(work_dir, file)?;
+) -> ErResult<i32, RunLibhdf5ProbeError> {
+    ensure_checkout(work_dir, config_path).er(file)?;
+    let resolved = resolve_file(work_dir, file).er(file)?;
     let mut cmd = Command::new(work_dir.join("tools/h5policy-probe"));
     cmd.arg(resolved);
+
     if let Some(bindir) = hdf5_bindir {
         cmd.arg("--hdf5-bindir").arg(bindir);
     }
+
     cmd.args(args);
-    run_passthrough(&mut cmd, "h5policy-probe")
+    run_passthrough(&mut cmd).er(file)
 }
+
+#[derive(Er)]
+pub struct RunDiffError;
 
 pub fn run_diff(
     work_dir: &Path,
     config_path: &Path,
     args: &[OsString],
-) -> ErResult<i32, CorpusError> {
-    ensure_checkout(work_dir, config_path)?;
+) -> ErResult<i32, RunDiffError> {
+    ensure_checkout(work_dir, config_path).er(())?;
     let mut resolved_args = Vec::with_capacity(args.len());
     let mut expect_bindir = false;
     for arg in args {
@@ -320,20 +356,24 @@ pub fn run_diff(
             resolved_args.push(arg.clone());
         }
     }
+
     run_python_tool(
-        work_dir,
         config_path,
         &work_dir.join("tools/h5policy-diff"),
         &resolved_args,
     )
+    .er(())
 }
+
+#[derive(Er)]
+pub struct RunMutateError;
 
 pub fn run_mutate(
     work_dir: &Path,
     config_path: &Path,
     args: &[OsString],
-) -> ErResult<i32, CorpusError> {
-    ensure_checkout(work_dir, config_path)?;
+) -> ErResult<i32, RunMutateError> {
+    ensure_checkout(work_dir, config_path).er(())?;
     let mut resolved_args = Vec::with_capacity(args.len());
     let mut expect_seed = false;
     for arg in args {
@@ -349,21 +389,26 @@ pub fn run_mutate(
             resolved_args.push(arg.clone());
         }
     }
+
     run_python_tool(
-        work_dir,
         config_path,
         &work_dir.join("tools/h5mutate"),
         &resolved_args,
     )
+    .er(())
+}
+
+#[derive(Er)]
+pub struct RunPythonToolError {
+    pub tool: PathBuf,
 }
 
 fn run_python_tool(
-    work_dir: &Path,
     config_path: &Path,
     tool: &Path,
     args: &[OsString],
-) -> ErResult<i32, CorpusError> {
-    let config = CorpusConfig::load(config_path).er(|| CorpusError::config(config_path))?;
+) -> ErResult<i32, RunPythonToolError> {
+    let config = CorpusConfig::load(config_path).er(tool)?;
     let python = config
         .corpus
         .python_version
@@ -396,24 +441,36 @@ fn run_python_tool(
     .arg(tool)
     .args(args)
     .env_remove("LD_LIBRARY_PATH");
-    let _ = work_dir;
-    run_passthrough(&mut cmd, &tool.display().to_string())
+
+    run_passthrough(&mut cmd).er(tool)
 }
 
-fn run_status(cmd: &mut Command, label: &str) -> ErResult<(), CorpusError> {
-    let status = cmd
-        .status()
-        .er(|| CorpusError::command_failed(label.to_owned()))?;
-    if !status.success() {
-        return Err(CorpusError::command_failed(format!("{label} exited with {status}")).into());
-    }
-    Ok(())
+#[derive(Er)]
+pub struct RunStatusError {
+    pub program: OsString,
+    pub args: Vec<OsString>,
 }
 
-fn run_passthrough(cmd: &mut Command, label: &str) -> ErResult<i32, CorpusError> {
-    let status = cmd
-        .status()
-        .er(|| CorpusError::command_failed(label.to_owned()))?;
+fn run_status(cmd: &mut Command) -> ErResult<(), RunStatusError> {
+    let status = cmd.status();
+
+    let e = |_| {
+        (
+            cmd.get_program(),
+            cmd.get_args().map(OsStr::to_owned).collect::<Vec<_>>(),
+        )
+    };
+
+    process::check_status(status.er(e)?).er(e)
+}
+
+#[derive(Er)]
+pub struct PassthroughError {
+    pub program: OsString,
+}
+
+fn run_passthrough(cmd: &mut Command) -> ErResult<i32, PassthroughError> {
+    let status = cmd.status().er(|_| cmd.get_program())?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -434,13 +491,22 @@ fn corpus_stamp(s: &CorpusSettings, hdf5_bindir: Option<&Path>) -> String {
     format!("{}bin={bin}\n", corpus_stamp_prefix(s))
 }
 
-fn matching_yaml_files(dir: &Path, query: &str) -> ErResult<Vec<(String, String)>, CorpusError> {
+#[derive(Er)]
+pub struct MatchingYamlError {
+    pub path: PathBuf,
+}
+
+fn matching_yaml_files(
+    dir: &Path,
+    query: &str,
+) -> ErResult<Vec<(String, String)>, MatchingYamlError> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
+
     let mut entries = Vec::new();
-    for entry in fs::read_dir(dir).er(|| CorpusError::io(dir))? {
-        let path = entry.er(|| CorpusError::io(dir))?.path();
+    for entry in fs::read_dir(dir).er(dir)? {
+        let path = entry.er(dir)?.path();
         if path.extension().and_then(OsStr::to_str) != Some("yml") {
             continue;
         }
@@ -449,9 +515,10 @@ fn matching_yaml_files(dir: &Path, query: &str) -> ErResult<Vec<(String, String)
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let text = fs::read_to_string(&path).er(|| CorpusError::io(&path))?;
+        let text = fs::read_to_string(&path).er(&path)?;
         entries.push((name, text));
     }
+
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let file_line = format!("file: {query}");
@@ -463,25 +530,42 @@ fn matching_yaml_files(dir: &Path, query: &str) -> ErResult<Vec<(String, String)
     if !exact.is_empty() {
         return Ok(exact);
     }
+
     Ok(entries
         .into_iter()
         .filter(|(name, text)| name.contains(query) || text.contains(query))
         .collect())
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> ErResult<(), CorpusError> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .status()
-        .er(|| CorpusError::command_failed(format!("git {}", args.join(" "))))?;
-    if !status.success() {
-        return Err(CorpusError::command_failed(format!(
-            "git {} exited with {status}",
-            args.join(" ")
-        ))
-        .into());
+fn git(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    // Otherwise Git can reset and clean the parent repo.
+    cmd.current_dir(dir)
+        .args(["--git-dir=.git", "--work-tree=."]);
+    cmd
+}
+
+#[derive(Er)]
+pub struct GitHeadError;
+
+fn git_head(dir: &Path) -> ErResult<Option<String>, GitHeadError> {
+    let output = git(dir)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .er(())?;
+
+    if output.status.code() == Some(1) {
+        return Ok(None);
     }
-    Ok(())
+
+    process::check_status(output.status)
+        .er_save("stderr", || String::from_utf8_lossy(&output.stderr))
+        .er(())?;
+    let head = String::from_utf8(output.stdout).er(())?;
+
+    Ok(Some(head.trim().to_owned()))
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> ErResult<(), RunStatusError> {
+    run_status(git(dir).args(args))
 }

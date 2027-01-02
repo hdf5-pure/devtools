@@ -67,13 +67,6 @@ impl ProbeReport {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeManifestReport {
-    Error(String),
-    Ok(Manifest),
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Manifest {
     pub groups: BTreeSet<String>,
@@ -206,14 +199,17 @@ fn diff_map<V: std::fmt::Debug + PartialEq>(
 
 #[cfg(test)]
 mod tests {
+    use er::{ErTest, ErTestExt as _};
+
     use super::*;
 
     #[test]
-    fn probe_output_roundtrip_and_diff_detects_mismatch() {
+    fn probe_output_roundtrip_and_diff_detects_mismatch() -> ErTest {
         let mut pure = Manifest {
             groups: BTreeSet::from(["/".to_owned()]),
             ..Manifest::default()
         };
+
         pure.datasets.insert(
             "/d".into(),
             DatasetEntry {
@@ -234,13 +230,15 @@ mod tests {
                 manifest: Some(pure.clone()),
             },
         };
-        let decoded: ProbeOutput =
-            serde_json::from_str(&serde_json::to_string(&out).unwrap()).unwrap();
+
+        let decoded: ProbeOutput = serde_json::from_str(&serde_json::to_string(&out)?)?;
         assert_eq!(decoded, out);
 
         let mut other = pure.clone();
-        other.datasets.get_mut("/d").unwrap().shape = vec![4];
+        other.datasets.get_mut("/d").er_test()?.shape = vec![4];
         assert!(diff_manifests(&pure, &pure).is_empty());
         assert_eq!(diff_manifests(&pure, &other).len(), 1);
+
+        Ok(())
     }
 }

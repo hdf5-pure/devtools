@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::Write as _;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 
-use er::{Er, ErContextExt as _, ErResult};
+use er::{Er, ErContextExt as _, ErPanicExt as _, ErResult, er_all, er_bail};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -19,16 +19,6 @@ const PINNED_VERSION: &str = "3.33.1";
 const OWN_STYLE: &str = ".vale/styles/Hdf5Pure";
 const LINT_FLAGS: &[&str] = &["--no-skip", "--no-exit", "--output=JSON"];
 const BATCH_SIZE: usize = 200;
-
-#[derive(Clone, Eq, Er, PartialEq)]
-pub enum ProseError {
-    ValeFailed { detail: String },
-    ValeParse,
-    GitFailed { detail: String },
-    BaseRefNotFound { base: String },
-    Io { path: PathBuf },
-    Util,
-}
 
 #[derive(Debug, Clone)]
 struct Engine {
@@ -209,66 +199,69 @@ impl AddedRun {
     }
 }
 
-pub fn run(command: ProseCommand) -> ErResult<ExitCode, ProseError> {
-    let root = util::repo_root().er(ProseError::util)?;
-    let engine = select_engine()?;
+#[derive(Er)]
+pub struct ProseError;
 
-    if matches!(command, ProseCommand::Sync) {
-        let code = run_sync(&engine, &root, &[])?;
-        return Ok(exit_code(code));
+pub fn run(command: ProseCommand) -> ErResult<ExitCode, ProseError> {
+    let root = util::repo_root().er(())?;
+    let engine = select_engine().er(())?;
+
+    if !matches!(command, ProseCommand::Sync) {
+        ensure_synced(&engine, &root).er(())?;
     }
 
-    ensure_synced(&engine, &root)?;
-
     match command {
-        ProseCommand::Sync => unreachable!(),
+        ProseCommand::Sync => {
+            let status = run_sync(&engine, &root, &[]).er(())?;
+            Ok(exit_code(status.code().unwrap_or(1)))
+        }
         ProseCommand::Test => {
-            let code = run_test_rules(&engine, &root)?;
+            let code = run_test_rules(&engine, &root).er(())?;
             Ok(exit_code(code))
         }
         ProseCommand::Docs => {
-            let files = docs_files(&root)?;
-            print_listing(&lint_whole_files(&engine, &root, &files)?);
+            let files = docs_files(&root).er(())?;
+            print_listing(&lint_whole_files(&engine, &root, &files).er(())?);
             Ok(ExitCode::SUCCESS)
         }
         ProseCommand::Source => {
-            let files = source_files(&root)?;
-            print_listing(&lint_whole_files(&engine, &root, &files)?);
+            let files = source_files(&root).er(())?;
+            print_listing(&lint_whole_files(&engine, &root, &files).er(())?);
             Ok(ExitCode::SUCCESS)
         }
         ProseCommand::Scripts => {
             let mut alerts = Vec::new();
-            for path in script_files(&root)? {
-                alerts.extend(lint_comments(&engine, &root, &path)?);
+            for path in script_files(&root).er(())? {
+                alerts.extend(lint_comments(&engine, &root, &path).er(())?);
             }
             print_listing(&alerts);
             Ok(ExitCode::SUCCESS)
         }
         ProseCommand::Commits { range } => {
             let mut alerts = Vec::new();
-            for commit in commits_in(&root, &range)? {
-                alerts.extend(lint_commit(&engine, &root, &commit)?);
+            for commit in commits_in(&root, &range).er(())? {
+                alerts.extend(lint_commit(&engine, &root, &commit).er(())?);
             }
             print_listing(&alerts);
             Ok(ExitCode::SUCCESS)
         }
         ProseCommand::Added { base } => {
-            let code = cmd_added(&engine, &root, &base)?;
+            let code = cmd_added(&engine, &root, &base).er(())?;
             Ok(exit_code(code))
         }
         ProseCommand::All => {
-            let docs = docs_files(&root)?;
-            print_listing(&lint_whole_files(&engine, &root, &docs)?);
-            let source = source_files(&root)?;
-            print_listing(&lint_whole_files(&engine, &root, &source)?);
+            let docs = docs_files(&root).er(())?;
+            print_listing(&lint_whole_files(&engine, &root, &docs).er(())?);
+            let source = source_files(&root).er(())?;
+            print_listing(&lint_whole_files(&engine, &root, &source).er(())?);
             let mut script_alerts = Vec::new();
-            for path in script_files(&root)? {
-                script_alerts.extend(lint_comments(&engine, &root, &path)?);
+            for path in script_files(&root).er(())? {
+                script_alerts.extend(lint_comments(&engine, &root, &path).er(())?);
             }
             print_listing(&script_alerts);
             let mut commit_alerts = Vec::new();
-            for commit in commits_in(&root, "origin/master..HEAD")? {
-                commit_alerts.extend(lint_commit(&engine, &root, &commit)?);
+            for commit in commits_in(&root, "origin/master..HEAD").er(())? {
+                commit_alerts.extend(lint_commit(&engine, &root, &commit).er(())?);
             }
             print_listing(&commit_alerts);
             Ok(ExitCode::SUCCESS)
@@ -280,21 +273,12 @@ fn exit_code(code: i32) -> ExitCode {
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
-fn normalize_version(output: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\d+(?:\.\d+)+").expect("valid regex"));
-    re.find(output).map(|m| m.as_str().to_owned())
+#[derive(Er)]
+pub struct SelectEngineError {
+    pub msg: &'static str,
 }
 
-fn reported_version(binary: &Path) -> Option<String> {
-    let output = Command::new(binary).arg("--version").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    normalize_version(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn select_engine() -> ErResult<Engine, ProseError> {
+fn select_engine() -> ErResult<Engine, SelectEngineError> {
     if let Ok(explicit) = env::var("VALE_BIN")
         && !explicit.is_empty()
     {
@@ -320,11 +304,12 @@ fn select_engine() -> ErResult<Engine, ProseError> {
     }
 
     if let Some(on_path) = util::find_in_path("vale") {
-        if let Some(ver) = reported_version(&on_path)
-            && ver != PINNED_VERSION
-        {
-            eprintln!("vale {ver} on PATH differs from bundled {PINNED_VERSION}");
+        match util::reported_version(&on_path, &["--version"]) {
+            Ok(ver) if ver == PINNED_VERSION => {}
+            Ok(ver) => eprintln!("vale {ver} on PATH differs from bundled {PINNED_VERSION}"),
+            Err(error) => eprintln!("{}", error.er_report()),
         }
+
         let description = on_path.display().to_string();
         return Ok(Engine {
             binary: on_path,
@@ -332,10 +317,12 @@ fn select_engine() -> ErResult<Engine, ProseError> {
         });
     }
 
-    Err(ProseError::vale_failed(
-        "vale not found beside h5p-dev or on PATH (set VALE_BIN or install the h5p-dev release archive)",
-    )
-    .into())
+    er_bail!("vale not found");
+}
+
+#[derive(Er)]
+pub struct RunValeError {
+    pub binary: PathBuf,
 }
 
 fn run_vale(
@@ -343,63 +330,57 @@ fn run_vale(
     root: &Path,
     args: &[&str],
     stdin_text: Option<&str>,
-) -> ErResult<String, ProseError> {
+) -> ErResult<Output, RunValeError> {
     let mut cmd = Command::new(&engine.binary);
     cmd.args(args)
         .current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
     if stdin_text.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
         cmd.stdin(Stdio::null());
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ProseError::vale_failed(format!("failed to spawn vale: {e}")))?;
+    let mut child = cmd.spawn().er(&engine.binary)?;
 
-    let output = if let Some(text) = stdin_text {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| ProseError::vale_failed("failed to open vale stdin"))?;
-        let text_bytes = text.as_bytes();
+    let (output, written) = if let Some(text) = stdin_text {
+        let stdin = child.stdin.take();
         thread::scope(|scope| {
-            let writer = scope.spawn(move || {
-                let _ = stdin.write_all(text_bytes);
-            });
-            let out = child.wait_with_output();
-            let _ = writer.join();
-            out
+            let writer = scope.spawn(move || util::write_stdin(stdin, text));
+            let output = child.wait_with_output();
+            (output, writer.join().er_panic(()).flatten())
         })
     } else {
-        child.wait_with_output()
-    }
-    .map_err(|e| ProseError::vale_failed(format!("failed to wait on vale: {e}")))?;
+        (child.wait_with_output(), Ok(()))
+    };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.is_empty() {
-            eprint!("{stderr}");
-        }
-        return Err(ProseError::vale_failed(format!("vale exited {}", output.status)).into());
-    }
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => er_bail!(&engine.binary, [error, written]),
+    };
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    er_all!(&engine.binary, [util::check_output(&output), written])?;
+
+    Ok(output)
 }
 
-fn run_sync(engine: &Engine, root: &Path, flags: &[&str]) -> ErResult<i32, ProseError> {
-    let status = Command::new(&engine.binary)
+#[derive(Er)]
+pub struct RunSyncError {
+    pub binary: PathBuf,
+}
+
+fn run_sync(engine: &Engine, root: &Path, flags: &[&str]) -> ErResult<ExitStatus, RunSyncError> {
+    Command::new(&engine.binary)
         .arg("sync")
         .args(flags)
         .current_dir(root)
         .status()
-        .map_err(|e| ProseError::vale_failed(format!("failed to run vale sync: {e}")))?;
-    Ok(status.code().unwrap_or(1))
+        .er(&engine.binary)
 }
 
-fn ensure_synced(engine: &Engine, root: &Path) -> ErResult<(), ProseError> {
+fn ensure_synced(engine: &Engine, root: &Path) -> ErResult<(), RunSyncError> {
     let grammars = root
         .join(".vale")
         .join("styles")
@@ -410,37 +391,38 @@ fn ensure_synced(engine: &Engine, root: &Path) -> ErResult<(), ProseError> {
     } else {
         &[]
     };
-    if run_sync(engine, root, flags)? != 0 {
-        return Err(
-            ProseError::vale_failed("vale could not sync the packages .vale.ini pins").into(),
-        );
-    }
-    Ok(())
+
+    let status = run_sync(engine, root, flags)?;
+    util::check_status(status).er(&engine.binary)
 }
 
-fn run_test_rules(engine: &Engine, root: &Path) -> ErResult<i32, ProseError> {
+#[derive(Er)]
+pub struct TestRulesError {
+    pub binary: PathBuf,
+}
+
+fn run_test_rules(engine: &Engine, root: &Path) -> ErResult<i32, TestRulesError> {
     let status = Command::new(&engine.binary)
         .args(["test", "--no-skip", "--coverage", OWN_STYLE])
         .current_dir(root)
         .status()
-        .map_err(|e| ProseError::vale_failed(format!("failed to run vale test: {e}")))?;
+        .er(&engine.binary)?;
     Ok(status.code().unwrap_or(1))
 }
 
-fn git_result<T>(result: Result<T, String>) -> ErResult<T, ProseError> {
-    Ok(result.map_err(ProseError::git_failed)?)
-}
+#[derive(Er)]
+pub struct ParseAlertsError;
 
 fn parse_alerts(
-    output: &str,
+    output: &Output,
     where_override: Option<&str>,
     commit: bool,
-) -> ErResult<Vec<Alert>, ProseError> {
-    if output.trim().is_empty() {
+) -> ErResult<Vec<Alert>, ParseAlertsError> {
+    if output.stdout.trim_ascii().is_empty() {
         return Ok(Vec::new());
     }
-    let parsed: BTreeMap<String, Vec<ValeJsonAlert>> =
-        serde_json::from_str(output).er(ProseError::vale_parse)?;
+
+    let parsed: BTreeMap<String, Vec<ValeJsonAlert>> = util::parse_json(output).er(())?;
     let mut found = Vec::new();
     for (key, entries) in parsed {
         let where_loc = match where_override {
@@ -459,6 +441,7 @@ fn parse_alerts(
             });
         }
     }
+
     Ok(found)
 }
 
@@ -499,8 +482,13 @@ fn comment_text(source: &str) -> String {
     out
 }
 
-fn tracked_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
-    let mut files: Vec<String> = git_result(git::at(root).working_files())?
+#[derive(Er)]
+pub struct TrackedFilesError;
+
+fn tracked_files(root: &Path) -> ErResult<Vec<String>, TrackedFilesError> {
+    let mut files: Vec<String> = git::at(root)
+        .working_files()
+        .er(())?
         .into_iter()
         .filter(|p| root.join(p).is_file())
         .collect();
@@ -508,21 +496,21 @@ fn tracked_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
     Ok(files)
 }
 
-fn docs_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
+fn docs_files(root: &Path) -> ErResult<Vec<String>, TrackedFilesError> {
     Ok(tracked_files(root)?
         .into_iter()
         .filter(|p| p.ends_with(".md") && !p.ends_with("summary.md"))
         .collect())
 }
 
-fn source_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
+fn source_files(root: &Path) -> ErResult<Vec<String>, TrackedFilesError> {
     Ok(tracked_files(root)?
         .into_iter()
         .filter(|p| p.ends_with(".rs"))
         .collect())
 }
 
-fn script_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
+fn script_files(root: &Path) -> ErResult<Vec<String>, TrackedFilesError> {
     Ok(tracked_files(root)?
         .into_iter()
         .filter(|p| {
@@ -534,34 +522,56 @@ fn script_files(root: &Path) -> ErResult<Vec<String>, ProseError> {
         .collect())
 }
 
+#[derive(Er)]
+pub struct LintFilesError {
+    pub msg: &'static str,
+}
+
 fn lint_whole_files(
     engine: &Engine,
     root: &Path,
     paths: &[String],
-) -> ErResult<Vec<Alert>, ProseError> {
+) -> ErResult<Vec<Alert>, LintFilesError> {
     let mut found = Vec::new();
     for batch in paths.chunks(BATCH_SIZE) {
         let mut args: Vec<&str> = Vec::with_capacity(LINT_FLAGS.len() + batch.len());
         args.extend_from_slice(LINT_FLAGS);
         args.extend(batch.iter().map(String::as_str));
-        let output = run_vale(engine, root, &args, None)?;
-        found.extend(parse_alerts(&output, None, false)?);
+        let output = run_vale(engine, root, &args, None).er("lint files")?;
+        found.extend(parse_alerts(&output, None, false).er("read alerts")?);
     }
+
     Ok(found)
 }
 
-fn lint_comments(engine: &Engine, root: &Path, path: &str) -> ErResult<Vec<Alert>, ProseError> {
+#[derive(Er)]
+pub struct LintCommentsError {
+    pub path: PathBuf,
+}
+
+fn lint_comments(
+    engine: &Engine,
+    root: &Path,
+    path: &str,
+) -> ErResult<Vec<Alert>, LintCommentsError> {
     let full_path = root.join(path);
-    let raw = fs::read(&full_path).er(|| ProseError::io(&full_path))?;
+    let raw = fs::read(&full_path).er(path)?;
     let text = comment_text(&String::from_utf8_lossy(&raw));
     let mut args = LINT_FLAGS.to_vec();
     args.push("--ext=.md");
-    let output = run_vale(engine, root, &args, Some(&text))?;
-    parse_alerts(&output, Some(path), false)
+    let output = run_vale(engine, root, &args, Some(&text)).er(path)?;
+    parse_alerts(&output, Some(path), false).er(path)
 }
 
-fn commits_in(root: &Path, revision_range: &str) -> ErResult<Vec<Commit>, ProseError> {
-    let found = git_result(git::at(root).commit_messages(revision_range))?
+#[derive(Er)]
+pub struct CommitsError {
+    pub range: String,
+}
+
+fn commits_in(root: &Path, revision_range: &str) -> ErResult<Vec<Commit>, CommitsError> {
+    let found = git::at(root)
+        .commit_messages(revision_range)
+        .er(revision_range)?
         .into_iter()
         .filter(|commit| !commit.message.starts_with("fixup! "))
         .map(|commit| Commit {
@@ -588,15 +598,25 @@ fn drop_superseded_amends(commits: Vec<Commit>) -> Vec<Commit> {
     kept
 }
 
-fn lint_commit(engine: &Engine, root: &Path, commit: &Commit) -> ErResult<Vec<Alert>, ProseError> {
+#[derive(Er)]
+pub struct LintCommitError {
+    pub hash: String,
+}
+
+fn lint_commit(
+    engine: &Engine,
+    root: &Path,
+    commit: &Commit,
+) -> ErResult<Vec<Alert>, LintCommitError> {
     let message = commit.message_to_lint();
     if message.trim().is_empty() {
         return Ok(Vec::new());
     }
+
     let mut args = LINT_FLAGS.to_vec();
     args.push("--ext=.commit");
-    let output = run_vale(engine, root, &args, Some(&message))?;
-    parse_alerts(&output, Some(&commit.hash), true)
+    let output = run_vale(engine, root, &args, Some(&message)).er(&commit.hash)?;
+    parse_alerts(&output, Some(&commit.hash), true).er(&commit.hash)
 }
 
 fn added_lines(diff: &str) -> HashMap<String, HashSet<usize>> {
@@ -609,7 +629,6 @@ fn added_lines(diff: &str) -> HashMap<String, HashSet<usize>> {
 
     let mut added: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut current: Option<String> = None;
-
     for line in diff.lines() {
         if let Some(caps) = file_re.captures(line) {
             current = Some(caps[1].to_owned());
@@ -641,35 +660,49 @@ fn count_byte_lines(bytes: &[u8]) -> usize {
     bytes.split(|&b| b == b'\n').count() - usize::from(bytes.ends_with(b"\n"))
 }
 
-fn untracked_added(root: &Path) -> ErResult<HashMap<String, HashSet<usize>>, ProseError> {
+#[derive(Er)]
+pub struct UntrackedError {
+    #[er(default)]
+    pub path: Option<PathBuf>,
+}
+
+fn untracked_added(root: &Path) -> ErResult<HashMap<String, HashSet<usize>>, UntrackedError> {
     let mut added = HashMap::new();
-    for path in git_result(git::at(root).untracked_files())? {
+    for path in git::at(root).untracked_files().er(())? {
         let full = root.join(&path);
         if !full.is_file() {
             continue;
         }
-        let bytes = fs::read(&full).er(|| ProseError::io(&full))?;
+        let bytes = fs::read(&full).er(&full)?;
         let count = count_byte_lines(&bytes);
         if count > 0 {
             added.insert(path, (1..=count).collect());
         }
     }
+
     Ok(added)
 }
 
-fn merge_base_with_head(root: &Path, base: &str) -> ErResult<String, ProseError> {
+#[derive(Er)]
+pub struct MergeBaseError {
+    pub base: String,
+    pub msg: &'static str,
+}
+
+fn merge_base_with_head(root: &Path, base: &str) -> ErResult<String, MergeBaseError> {
     let repo = git::at(root);
-    if !git_result(repo.is_commit(base))? {
-        return Err(ProseError::base_ref_not_found(base).into());
+    if !repo.is_commit(base).er((base, "look up commit"))? {
+        er_bail!((base, "no such commit"));
     }
-    git_result(repo.merge_base_with_head(base))
+
+    repo.merge_base_with_head(base)
+        .er((base, "find merge base"))
 }
 
 fn changelog_summary_lines(text: &str) -> HashSet<usize> {
     let mut in_section = false;
     let mut in_summary = false;
     let mut summary_lines = HashSet::new();
-
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
         if line.starts_with("## [") {
@@ -706,18 +739,26 @@ fn changelog_released_lines(text: &str) -> HashSet<usize> {
     released
 }
 
+#[derive(Er)]
+pub struct AddedSinceError {
+    pub merge_base: String,
+    pub msg: &'static str,
+}
+
 fn added_since(
     root: &Path,
     merge_base: &str,
-) -> ErResult<HashMap<String, HashSet<usize>>, ProseError> {
-    let diff = git_result(git::at(root).added_lines_since(merge_base))?;
+) -> ErResult<HashMap<String, HashSet<usize>>, AddedSinceError> {
+    let diff = git::at(root)
+        .added_lines_since(merge_base)
+        .er((merge_base, "diff"))?;
     let mut added = added_lines(&diff);
-    added.extend(untracked_added(root)?);
+    added.extend(untracked_added(root).er((merge_base, "count untracked lines"))?);
 
     if let Some(lines) = added.get_mut("CHANGELOG.md") {
         let changelog_path = root.join("CHANGELOG.md");
         if changelog_path.is_file() {
-            let raw = fs::read(&changelog_path).er(|| ProseError::io(&changelog_path))?;
+            let raw = fs::read(&changelog_path).er((merge_base, "read CHANGELOG.md"))?;
             let text = String::from_utf8_lossy(&raw);
             let excluded_summary = changelog_summary_lines(&text);
             let excluded_released = changelog_released_lines(&text);
@@ -730,28 +771,38 @@ fn added_since(
     Ok(added)
 }
 
-fn collect_run(engine: &Engine, root: &Path, base: &str) -> ErResult<AddedRun, ProseError> {
-    let merge_base = merge_base_with_head(root, base)?;
-    let added = added_since(root, &merge_base)?;
+#[derive(Er)]
+pub struct CollectRunError {
+    pub base: String,
+}
 
-    let mut linted = docs_files(root)?;
-    linted.extend(source_files(root)?);
+fn collect_run(engine: &Engine, root: &Path, base: &str) -> ErResult<AddedRun, CollectRunError> {
+    let merge_base = merge_base_with_head(root, base).er(base)?;
+    let added = added_since(root, &merge_base).er(base)?;
+
+    let mut linted = docs_files(root).er(base)?;
+    linted.extend(source_files(root).er(base)?);
     let prose: Vec<String> = linted
         .into_iter()
         .filter(|path| added.contains_key(path))
         .collect();
-    let scripts: Vec<String> = script_files(root)?
+    let scripts: Vec<String> = script_files(root)
+        .er(base)?
         .into_iter()
         .filter(|path| added.contains_key(path))
         .collect();
-    let commits = commits_in(root, &format!("{base}..HEAD"))?;
+    let commits = commits_in(root, &format!("{base}..HEAD")).er(base)?;
 
-    let mut alerts = keep_added(lint_whole_files(engine, root, &prose)?, &added);
+    let mut alerts = keep_added(lint_whole_files(engine, root, &prose).er(base)?, &added);
     for path in &scripts {
-        alerts.extend(keep_added(lint_comments(engine, root, path)?, &added));
+        alerts.extend(keep_added(
+            lint_comments(engine, root, path).er(base)?,
+            &added,
+        ));
     }
+
     for commit in &commits {
-        alerts.extend(lint_commit(engine, root, commit)?);
+        alerts.extend(lint_commit(engine, root, commit).er(base)?);
     }
 
     Ok(AddedRun {
@@ -765,22 +816,35 @@ fn collect_run(engine: &Engine, root: &Path, base: &str) -> ErResult<AddedRun, P
     })
 }
 
-fn style_rule_counts(root: &Path, styles: &[String]) -> Vec<String> {
+#[derive(Er)]
+pub struct StyleRuleCountsError {
+    pub path: PathBuf,
+}
+
+fn style_rule_counts(
+    root: &Path,
+    styles: &[String],
+) -> ErResult<Vec<String>, StyleRuleCountsError> {
     let mut counts = Vec::with_capacity(styles.len());
     for style in styles {
         let style_dir = root.join(".vale").join("styles").join(style);
-        let rule_count = fs::read_dir(&style_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.ends_with(".yml") && !name.ends_with(".test.yml"))
-            })
-            .count();
+        let entries = match fs::read_dir(&style_dir) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => er_bail!(&style_dir, error),
+        };
+
+        let mut rule_count = 0;
+        for entry in entries.into_iter().flatten() {
+            let name = entry.er(&style_dir)?.file_name();
+            if name
+                .to_str()
+                .is_some_and(|name| name.ends_with(".yml") && !name.ends_with(".test.yml"))
+            {
+                rule_count += 1;
+            }
+        }
+
         if rule_count > 0 {
             counts.push(format!(
                 "style {style}: {}",
@@ -790,7 +854,8 @@ fn style_rule_counts(root: &Path, styles: &[String]) -> Vec<String> {
             counts.push(format!("style {style}: built into vale"));
         }
     }
-    counts
+
+    Ok(counts)
 }
 
 fn print_group(name: &str, lines: &[String]) {
@@ -801,10 +866,15 @@ fn print_group(name: &str, lines: &[String]) {
     println!("::endgroup::");
 }
 
-fn print_detail(engine: &Engine, root: &Path, run: &AddedRun) -> ErResult<(), ProseError> {
+#[derive(Er)]
+pub struct PrintDetailError {
+    pub msg: &'static str,
+}
+
+fn print_detail(engine: &Engine, root: &Path, run: &AddedRun) -> ErResult<(), PrintDetailError> {
     let totals = run.totals();
-    let config_raw = run_vale(engine, root, &["ls-config"], None)?;
-    let config: ValeConfig = serde_json::from_str(&config_raw).er(ProseError::vale_parse)?;
+    let config_raw = run_vale(engine, root, &["ls-config"], None).er("read config")?;
+    let config: ValeConfig = util::parse_json(&config_raw).er("invalid vale config")?;
 
     let off: Vec<&str> = config
         .checks
@@ -813,7 +883,9 @@ fn print_detail(engine: &Engine, root: &Path, run: &AddedRun) -> ErResult<(), Pr
         .map(|(name, _)| name.as_str())
         .collect();
 
-    let merge_base_line = git_result(git::at(root).hash_and_subject(&run.merge_base))?;
+    let merge_base_line = git::at(root)
+        .hash_and_subject(&run.merge_base)
+        .er("describe merge base")?;
     print_group(
         "vale: range",
         &[
@@ -822,17 +894,17 @@ fn print_detail(engine: &Engine, root: &Path, run: &AddedRun) -> ErResult<(), Pr
         ],
     );
 
-    let version_line = run_vale(engine, root, &["--version"], None)?;
+    let version = run_vale(engine, root, &["--version"], None).er("read version")?;
     print_group(
         "vale: engine",
         &[
             format!("command: {}", engine.description),
-            version_line.trim().to_owned(),
+            String::from_utf8_lossy(&version.stdout).trim().to_owned(),
         ],
     );
 
     let mut config_lines = vec![format!("config: {}", config.config_files.join(", "))];
-    config_lines.extend(style_rule_counts(root, &config.base_styles));
+    config_lines.extend(style_rule_counts(root, &config.base_styles).er("count style rules")?);
     config_lines.push(format!("off: {}", off.join(", ")));
     print_group("vale: config", &config_lines);
 
@@ -864,6 +936,7 @@ fn print_detail(engine: &Engine, root: &Path, run: &AddedRun) -> ErResult<(), Pr
     for alert in &run.alerts {
         *by_rule_map.entry(alert.check.as_str()).or_default() += 1;
     }
+
     let mut by_rule: Vec<(&str, usize)> = by_rule_map.into_iter().collect();
     by_rule.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let rule_lines = if by_rule.is_empty() {
@@ -874,23 +947,32 @@ fn print_detail(engine: &Engine, root: &Path, run: &AddedRun) -> ErResult<(), Pr
             .map(|(check, count)| format!("{count:7} {check}"))
             .collect()
     };
+
     print_group("vale: alerts by rule", &rule_lines);
 
     Ok(())
 }
 
-fn cmd_added(engine: &Engine, root: &Path, base: &str) -> ErResult<i32, ProseError> {
-    let run = collect_run(engine, root, base)?;
+#[derive(Er)]
+pub struct CmdAddedError {
+    pub base: String,
+}
+
+fn cmd_added(engine: &Engine, root: &Path, base: &str) -> ErResult<i32, CmdAddedError> {
+    let run = collect_run(engine, root, base).er(base)?;
     for alert in &run.alerts {
         println!("{}", alert.annotation());
     }
+
     let verbose = env::var("VALE_VERBOSE").is_ok_and(|v| !v.is_empty())
         || env::var("GITHUB_ACTIONS").is_ok_and(|v| !v.is_empty());
     if verbose {
-        print_detail(engine, root, &run)?;
+        print_detail(engine, root, &run).er(base)?;
     }
+
     let totals = run.totals();
     println!("{}", totals.summary(base));
+
     Ok(if totals.errors > 0 { 1 } else { 0 })
 }
 

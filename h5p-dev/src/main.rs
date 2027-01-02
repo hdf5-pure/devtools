@@ -12,35 +12,18 @@ mod util;
 use std::process::ExitCode;
 
 use clap::Parser as _;
+use er::{ErContextExt as _, ErMain};
 
 use crate::cli::{Cli, Command};
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
-        Ok(code) => code,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            ExitCode::FAILURE
-        }
+fn main() -> ErMain<ExitCode> {
+    match Cli::parse().command {
+        Command::Hdf5 { command } => hdf5::run(command).er(())?,
+        Command::Prose { command } => return Ok(prose::run(command).er(())?),
+        Command::Mutants(args) => return Ok(mutants::run(args).er(())?),
+        Command::Semver(args) => semver::run(args).er(())?,
+        Command::Release { command } => release::run(command).er(())?,
     }
-}
 
-fn run(cli: Cli) -> Result<ExitCode, String> {
-    match cli.command {
-        Command::Hdf5 { command } => {
-            hdf5::run(command).map_err(|e| e.er_report())?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::Prose { command } => prose::run(command).map_err(|e| e.er_report()),
-        Command::Mutants(args) => mutants::run(args).map_err(|e| e.er_report()),
-        Command::Semver(args) => {
-            semver::run(args).map_err(|e| e.er_report())?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::Release { command } => {
-            release::run(command).map_err(|e| e.er_report())?;
-            Ok(ExitCode::SUCCESS)
-        }
-    }
+    Ok(ExitCode::SUCCESS)
 }

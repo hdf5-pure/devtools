@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use er::{Er, ErContextExt as _, ErResult};
+use er::{Er, ErContextExt as _, ErResult, er_all, er_bail};
 use serde::Deserialize;
 
 use crate::cli::Hdf5Command;
@@ -13,22 +12,11 @@ use crate::util;
 const STAMP_FILE: &str = ".devtools-sha256";
 const MANIFEST_REL: &str = ".config/hdf5-releases.toml";
 
-const SUPPORTED_TARGETS: &str =
-    "x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc";
-
-#[derive(Clone, Eq, Er, PartialEq)]
-pub enum Hdf5Error {
-    ReadManifest { path: PathBuf },
-    ParseManifest { path: PathBuf },
-    UnsupportedHost { os: String, arch: String },
-    UnknownVersion { version: String },
-    MissingSha256 { version: String, target: String },
-    NotInstalled { prefix: PathBuf, version: String },
-    MissingH5dump { archive: String },
-    Io { path: PathBuf },
-    Serialize,
-    Util,
-}
+const SUPPORTED_TARGETS: &[&str] = &[
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+];
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -50,27 +38,18 @@ struct SeriesEntry {
     sha256: BTreeMap<String, String>,
 }
 
-pub fn run(command: Hdf5Command) -> ErResult<(), Hdf5Error> {
-    let root = util::repo_root().er(Hdf5Error::util)?;
-    let manifest_path = root.join(MANIFEST_REL);
-    let text =
-        fs::read_to_string(&manifest_path).er(|| Hdf5Error::read_manifest(&manifest_path))?;
-    let manifest: Manifest =
-        toml::from_str(&text).er(|| Hdf5Error::parse_manifest(&manifest_path))?;
+#[derive(Er)]
+pub struct Hdf5Error;
 
-    let mut entries: Vec<(String, SeriesEntry)> = Vec::with_capacity(manifest.series.len());
-    for (key, value) in manifest.series {
-        let entry: SeriesEntry = value
-            .try_into()
-            .er(|| Hdf5Error::parse_manifest(&manifest_path))?;
-        entries.push((key, entry));
-    }
+pub fn run(command: Hdf5Command) -> ErResult<(), Hdf5Error> {
+    let root = util::repo_root().er(())?;
+    let (devtools, entries) = load_manifest(&root.join(MANIFEST_REL)).er(())?;
 
     match command {
         Hdf5Command::List { json } => {
             let versions: Vec<&str> = entries.iter().map(|(_, e)| e.version.as_str()).collect();
             if json {
-                let encoded = serde_json::to_string(&versions).er(Hdf5Error::serialize)?;
+                let encoded = serde_json::to_string(&versions).er(())?;
                 println!("{encoded}");
             } else {
                 for version in versions {
@@ -80,53 +59,122 @@ pub fn run(command: Hdf5Command) -> ErResult<(), Hdf5Error> {
             Ok(())
         }
         Hdf5Command::Feature { version } => {
-            let entry = resolve_entry(&entries, &version)?;
+            let entry = resolve_entry(&entries, &version).er(())?;
             println!("{}", entry.feature);
             Ok(())
         }
         Hdf5Command::Env { version } => {
-            let entry = resolve_entry(&entries, &version)?;
-            let prefix = root.join("tmp").join("hdf5").join(&entry.version);
-            if !has_h5dump(&prefix) {
-                return Err(Hdf5Error::not_installed(&prefix, &entry.version).into());
-            }
+            let entry = resolve_entry(&entries, &version).er(())?;
+            let prefix = installed_prefix(&root, entry).er(())?;
             for line in exports(&prefix, env::consts::OS) {
                 println!("{line}");
             }
             Ok(())
         }
         Hdf5Command::Install { version } => {
-            let entry = resolve_entry(&entries, &version)?;
-            let prefix = root.join("tmp").join("hdf5").join(&entry.version);
-            install(&prefix, &manifest.devtools, entry)?;
+            let entry = resolve_entry(&entries, &version).er(())?;
+            let prefix = prefix(&root, entry);
+            install(&prefix, &devtools, entry).er(())?;
             println!("==> HDF5 {} under {}", entry.version, prefix.display());
             Ok(())
         }
     }
 }
 
+#[derive(Er)]
+pub struct SeriesError {
+    pub series: String,
+}
+
+#[derive(Er)]
+pub struct LoadManifestError {
+    pub path: PathBuf,
+}
+
+fn load_manifest(
+    path: &Path,
+) -> ErResult<(DevtoolsConfig, Vec<(String, SeriesEntry)>), LoadManifestError> {
+    let text = fs::read_to_string(path).er(path)?;
+    let manifest: Manifest = toml::from_str(&text).er(path)?;
+
+    let series = manifest.series.into_iter().map(|(key, value)| {
+        value
+            .try_into()
+            .er::<SeriesError>(&key)
+            .map(|entry| (key, entry))
+    });
+    let entries = er_all!(path, series)?;
+
+    Ok((manifest.devtools, entries))
+}
+
+#[derive(Er)]
+pub struct UnknownVersionError {
+    pub version: String,
+}
+
 fn resolve_entry<'a>(
     entries: &'a [(String, SeriesEntry)],
     version: &str,
-) -> ErResult<&'a SeriesEntry, Hdf5Error> {
+) -> ErResult<&'a SeriesEntry, UnknownVersionError> {
     entries
         .iter()
         .find(|(key, entry)| version == key || version == entry.version)
         .map(|(_, entry)| entry)
-        .ok_or_else(|| Hdf5Error::unknown_version(version).into())
+        .er(version)
 }
 
-fn host_target(os: &str, arch: &str) -> ErResult<&'static str, Hdf5Error> {
-    match (os, arch) {
-        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
-        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
-        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
-        _ => Err(Hdf5Error::unsupported_host(
-            os,
-            format!("{arch}; supported targets: {SUPPORTED_TARGETS}"),
-        )
-        .into()),
+fn prefix(root: &Path, entry: &SeriesEntry) -> PathBuf {
+    root.join("tmp").join("hdf5").join(&entry.version)
+}
+
+#[derive(Er)]
+pub struct NotInstalledError {
+    pub version: String,
+    pub prefix: PathBuf,
+}
+
+fn installed_prefix(root: &Path, entry: &SeriesEntry) -> ErResult<PathBuf, NotInstalledError> {
+    let prefix = prefix(root, entry);
+    if !has_h5dump(&prefix) {
+        er_bail!((&entry.version, &prefix));
     }
+
+    Ok(prefix)
+}
+
+#[derive(Er)]
+pub struct UnsupportedHostError {
+    pub os: String,
+    pub arch: String,
+    #[er(default = SUPPORTED_TARGETS)]
+    pub supported: &'static [&'static str],
+}
+
+fn host_target(os: &str, arch: &str) -> ErResult<&'static str, UnsupportedHostError> {
+    Ok(match (os, arch) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        _ => er_bail!((os, arch)),
+    })
+}
+
+#[derive(Er)]
+pub struct MissingSha256Error {
+    pub version: String,
+    pub target: String,
+}
+
+fn archive_sha256<'a>(
+    entry: &'a SeriesEntry,
+    target: &str,
+) -> ErResult<&'a String, MissingSha256Error> {
+    entry
+        .sha256
+        .get(target)
+        .filter(|s| !s.is_empty())
+        .er((&entry.version, target))
 }
 
 fn has_h5dump(prefix: &Path) -> bool {
@@ -134,25 +182,25 @@ fn has_h5dump(prefix: &Path) -> bool {
     bin.join("h5dump").is_file() || bin.join("h5dump.exe").is_file()
 }
 
+#[derive(Er)]
+pub struct InstallError {
+    pub version: String,
+    pub prefix: PathBuf,
+    pub msg: &'static str,
+}
+
 fn install(
     prefix: &Path,
     devtools: &DevtoolsConfig,
     entry: &SeriesEntry,
-) -> ErResult<(), Hdf5Error> {
-    let target = host_target(env::consts::OS, env::consts::ARCH)?;
-    let sha256 = entry
-        .sha256
-        .get(target)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Hdf5Error::missing_sha256(&entry.version, target))?;
+) -> ErResult<(), InstallError> {
+    let e = |msg| (&entry.version, prefix, msg);
+
+    let target = host_target(env::consts::OS, env::consts::ARCH).er(e("select archive"))?;
+    let sha256 = archive_sha256(entry, target).er(e("look up checksum"))?;
 
     let stamp = prefix.join(STAMP_FILE);
-    if stamp.is_file()
-        && fs::read_to_string(&stamp)
-            .map(|s| s.trim() == sha256)
-            .unwrap_or(false)
-        && has_h5dump(prefix)
-    {
+    if fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == sha256) && has_h5dump(prefix) {
         return Ok(());
     }
 
@@ -165,25 +213,28 @@ fn install(
     let tmp_dir = tempfile::Builder::new()
         .prefix(&format!("hdf5-{}-", entry.version))
         .tempdir()
-        .er(|| Hdf5Error::io(env::temp_dir()))?;
+        .er(e("create temporary directory"))?;
     let archive_path = tmp_dir.path().join(&archive_name);
 
     println!("==> downloading {archive_name}");
-    let _ = io::stdout().flush();
-    util::download_and_verify(&url, &archive_name, sha256, &archive_path).er(Hdf5Error::util)?;
+    util::download_and_verify(&url, &archive_name, sha256, &archive_path)
+        .er(e("download archive"))?;
 
     println!("==> extracting {archive_name}");
-    let _ = io::stdout().flush();
+
     if prefix.exists() {
-        fs::remove_dir_all(prefix).er(|| Hdf5Error::io(prefix))?;
+        fs::remove_dir_all(prefix).er(e("remove old install"))?;
     }
-    fs::create_dir_all(prefix).er(|| Hdf5Error::io(prefix))?;
-    util::extract_tar_gz(&archive_path, prefix).er(Hdf5Error::util)?;
+
+    fs::create_dir_all(prefix).er(e("create prefix"))?;
+    util::extract_tar_gz(&archive_path, prefix).er(e("extract archive"))?;
 
     if !has_h5dump(prefix) {
-        return Err(Hdf5Error::missing_h5dump(archive_name).into());
+        er_bail!(e("missing bin/h5dump"));
     }
-    fs::write(&stamp, format!("{sha256}\n")).er(|| Hdf5Error::io(&stamp))?;
+
+    fs::write(&stamp, format!("{sha256}\n")).er(e("write stamp"))?;
+
     Ok(())
 }
 

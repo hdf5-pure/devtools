@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use er::{Er, ErContextExt as _, ErResult, er_all};
 use serde::Deserialize;
 
 use crate::cargo_args::Selected;
@@ -38,30 +39,47 @@ pub struct Suites {
     pub suites: BTreeMap<String, Suite>,
 }
 
+#[derive(Er)]
+pub struct LoadSuitesError {
+    pub path: PathBuf,
+}
+
+#[derive(Er)]
+pub struct UnknownSuiteError {
+    pub name: String,
+    pub available: Vec<String>,
+}
+
 impl Suites {
-    pub fn load(root: &Path) -> Result<Self, String> {
+    pub fn load(root: &Path) -> ErResult<Self, LoadSuitesError> {
         let path = root.join(CONFIG_PATH);
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        toml::from_str(&text).map_err(|e| format!("invalid {CONFIG_PATH}: {e}"))
+        let text = fs::read_to_string(&path).er(&path)?;
+        toml::from_str(&text).er(&path)
     }
 
-    pub fn suite(&self, name: &str) -> Result<&Suite, String> {
-        self.suites.get(name).ok_or_else(|| {
-            let known: Vec<&str> = self.suites.keys().map(String::as_str).collect();
-            format!(
-                "no suite '{name}' in {CONFIG_PATH} (available: {})",
-                known.join(", ")
-            )
-        })
+    pub fn suite(&self, name: &str) -> ErResult<&Suite, UnknownSuiteError> {
+        self.suites
+            .get(name)
+            .er(|_| (name, self.suites.keys().cloned().collect::<Vec<_>>()))
     }
+}
+
+#[derive(Er)]
+pub struct SuiteFilesError {
+    pub path: PathBuf,
 }
 
 impl Suite {
     /// The `cargo-mutants` arguments of this suite. Each default yields to an argument of the
     /// same kind in `selected`, and `-p` also replaces the files, which belong to the packages.
-    pub fn arguments(&self, root: &Path, selected: Selected) -> Result<Vec<String>, String> {
-        self.check_files(root)?;
+    pub fn arguments(
+        &self,
+        root: &Path,
+        selected: Selected,
+    ) -> ErResult<Vec<String>, SuiteFilesError> {
+        let files = self.files.iter().map(|pattern| check_file(root, pattern));
+        er_all!(root.join(CONFIG_PATH), files)?;
+
         let mut arguments = Vec::new();
         if !selected.packages {
             for package in &self.packages {
@@ -81,28 +99,37 @@ impl Suite {
                 arguments.extend(["--features".to_owned(), self.features.join(",")]);
             }
         }
+
         for arg in &self.cargo_test_args {
             arguments.push(format!("--cargo-test-arg={arg}"));
         }
+
         Ok(arguments)
     }
+}
 
-    /// Fail on an entry of `files` that matches nothing, as after a rename.
-    fn check_files(&self, root: &Path) -> Result<(), String> {
-        for pattern in &self.files {
-            let full = root.join(pattern);
-            let mut matches = glob::glob(&full.to_string_lossy())
-                .map_err(|e| format!("invalid glob '{pattern}' in {CONFIG_PATH}: {e}"))?;
-            if matches.next().is_none() {
-                return Err(format!("'{pattern}' in {CONFIG_PATH} matches no file"));
-            }
-        }
-        Ok(())
-    }
+#[derive(Er)]
+pub struct SuitePatternError {
+    pub pattern: String,
+    pub msg: &'static str,
+}
+
+/// Fail on an entry of `files` that matches nothing, as after a rename.
+fn check_file(root: &Path, pattern: &str) -> ErResult<(), SuitePatternError> {
+    let full = root.join(pattern);
+    let mut matches = glob::glob(&full.to_string_lossy()).er((pattern, "invalid glob"))?;
+    matches
+        .next()
+        .er((pattern, "no matching files"))?
+        .er((pattern, "read matching path"))?;
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use er::{ErTest, er_assert_err};
+
     use super::*;
 
     const SAMPLE: &str = r#"
@@ -118,12 +145,16 @@ files = ["src/lib.rs"]
 cargo_test_args = ["--lib", "core::"]
 "#;
 
-    fn root() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::create_dir_all(dir.path().join("src/nested")).expect("mkdir");
-        fs::write(dir.path().join("src/lib.rs"), "").expect("write");
-        fs::write(dir.path().join("src/nested/mod.rs"), "").expect("write");
-        dir
+    #[derive(Er)]
+    pub struct RootError;
+
+    fn root() -> ErResult<tempfile::TempDir, RootError> {
+        let dir = tempfile::tempdir().er(())?;
+        fs::create_dir_all(dir.path().join("src/nested")).er(())?;
+        fs::write(dir.path().join("src/lib.rs"), "").er(())?;
+        fs::write(dir.path().join("src/nested/mod.rs"), "").er(())?;
+
+        Ok(dir)
     }
 
     fn none() -> Selected {
@@ -135,19 +166,16 @@ cargo_test_args = ["--lib", "core::"]
     }
 
     #[test]
-    fn a_suite_becomes_cargo_mutants_arguments() {
-        let suites: Suites = toml::from_str(SAMPLE).unwrap();
-        let dir = root();
+    fn a_suite_becomes_cargo_mutants_arguments() -> ErTest {
+        let suites: Suites = toml::from_str(SAMPLE)?;
+        let dir = root()?;
+
         assert_eq!(
-            suites.diff.arguments(dir.path(), none()).unwrap(),
+            suites.diff.arguments(dir.path(), none())?,
             strings(&["-p", "a", "-p", "b", "-f", "src/**/*.rs", "--all-features"])
         );
         assert_eq!(
-            suites
-                .suite("core")
-                .unwrap()
-                .arguments(dir.path(), none())
-                .unwrap(),
+            suites.suite("core")?.arguments(dir.path(), none())?,
             strings(&[
                 "-p",
                 "a",
@@ -159,51 +187,54 @@ cargo_test_args = ["--lib", "core::"]
                 "--cargo-test-arg=core::",
             ])
         );
+
+        Ok(())
     }
 
     #[test]
-    fn user_selections_replace_the_defaults_of_their_kind() {
-        let suites: Suites = toml::from_str(SAMPLE).unwrap();
-        let dir = root();
+    fn user_selections_replace_the_defaults_of_their_kind() -> ErTest {
+        let suites: Suites = toml::from_str(SAMPLE)?;
+        let dir = root()?;
         let select = |args: &[&str]| Selected::in_args(&strings(args));
+
         assert_eq!(
-            suites
-                .diff
-                .arguments(dir.path(), select(&["-p", "z"]))
-                .unwrap(),
+            suites.diff.arguments(dir.path(), select(&["-p", "z"]))?,
             strings(&["--all-features"])
         );
         assert_eq!(
             suites
                 .diff
-                .arguments(dir.path(), select(&["--features", "f"]))
-                .unwrap(),
+                .arguments(dir.path(), select(&["--features", "f"]))?,
             strings(&["-p", "a", "-p", "b", "-f", "src/**/*.rs"])
         );
         assert_eq!(
             suites
                 .diff
-                .arguments(dir.path(), select(&["-f", "src/lib.rs"]))
-                .unwrap(),
+                .arguments(dir.path(), select(&["-f", "src/lib.rs"]))?,
             strings(&["-p", "a", "-p", "b", "--all-features"])
         );
+
+        Ok(())
     }
 
     #[test]
-    fn unknown_keys_suites_and_unmatched_files_are_errors() {
+    fn unknown_keys_suites_and_unmatched_files_are_errors() -> ErTest {
         assert!(toml::from_str::<Suites>("[suites.a]\npackage = [\"x\"]").is_err());
         assert!(toml::from_str::<Suites>("extra = 1").is_err());
 
-        let suites: Suites = toml::from_str(SAMPLE).unwrap();
-        let message = suites.suite("nope").unwrap_err();
-        assert!(message.contains("available: core"), "{message}");
+        let suites: Suites = toml::from_str(SAMPLE)?;
+        let error = er_assert_err!(suites.suite("nope"));
+        assert_eq!(error.top.available, ["core"]);
 
-        let dir = root();
+        let dir = root()?;
         let missing = Suite {
-            files: strings(&["src/gone.rs"]),
+            files: strings(&["src/gone.rs", "src/missing.rs"]),
             ..Suite::default()
         };
-        let message = missing.arguments(dir.path(), none()).unwrap_err();
-        assert!(message.contains("matches no file"), "{message}");
+
+        let error = er_assert_err!(missing.arguments(dir.path(), none()));
+        assert_eq!(error.er_find_all::<SuitePatternError>().count(), 2);
+
+        Ok(())
     }
 }

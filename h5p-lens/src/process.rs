@@ -1,17 +1,13 @@
 use std::ffi::OsStr;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread::{self, ScopedJoinHandle};
 use std::time::Duration;
 
-use er::{Er, ErContextExt as _, ErResult};
+use er::{Er, ErContextExt as _, ErPanicExt as _, ErResult, ErResultSaveExt as _, er_all, er_bail};
+use serde::de::DeserializeOwned;
 use wait_timeout::ChildExt as _;
-
-#[derive(Clone, Eq, Er, PartialEq)]
-pub enum ProcessError {
-    Spawn { program: PathBuf },
-    Wait { program: PathBuf },
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessBounds {
@@ -28,40 +24,34 @@ impl Default for ProcessBounds {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ProbeExec<T> {
-    Output(T),
-    Failed(String),
-    TimedOut {
-        timeout_seconds: u64,
-        detail: String,
-    },
+#[derive(Er)]
+#[er(fmt_display = "{status}")]
+pub struct ExitError {
+    pub status: ExitStatus,
 }
 
-impl<T> ProbeExec<T> {
-    pub fn into_result(self) -> Result<T, String> {
-        match self {
-            Self::Output(v) => Ok(v),
-            Self::Failed(msg) => Err(msg),
-            Self::TimedOut {
-                timeout_seconds,
-                detail,
-            } => {
-                if detail.is_empty() {
-                    Err(format!("timed out after {timeout_seconds}s"))
-                } else {
-                    Err(format!("timed out after {timeout_seconds}s: {detail}"))
-                }
-            }
-        }
+pub fn check_status(status: ExitStatus) -> ErResult<(), ExitError> {
+    if !status.success() {
+        er_bail!(status);
     }
+
+    Ok(())
 }
 
-pub fn run_bounded_command<S: AsRef<OsStr>>(
+#[derive(Er)]
+pub enum RunBoundedError {
+    Fail { program: PathBuf },
+    Json { program: PathBuf },
+    Spawn { program: PathBuf },
+    Timeout { program: PathBuf, seconds: u64 },
+    Wait { program: PathBuf },
+}
+
+pub fn run_bounded_json<T: DeserializeOwned>(
     program: &Path,
-    args: &[S],
+    args: &[impl AsRef<OsStr>],
     bounds: ProcessBounds,
-) -> ErResult<ProbeExec<Vec<u8>>, ProcessError> {
+) -> ErResult<T, RunBoundedError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -70,74 +60,71 @@ pub fn run_bounded_command<S: AsRef<OsStr>>(
     #[cfg(target_os = "linux")]
     configure_rlimit_as(&mut cmd, bounds.virtual_memory_kib);
 
-    let mut child = cmd.spawn().er(|| ProcessError::spawn(program))?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_reader = thread::spawn(move || read_pipe(stdout_pipe.as_mut()));
-    let err_reader = thread::spawn(move || read_pipe(stderr_pipe.as_mut()));
+    let mut child = cmd.spawn().er(|| RunBoundedError::spawn(program))?;
 
-    let timeout = Duration::from_secs(bounds.timeout_seconds);
-    let status = match child
-        .wait_timeout(timeout)
-        .er(|| ProcessError::wait(program))?
-    {
-        Some(status) => Some(status),
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
+    let fail = || RunBoundedError::fail(program);
+
+    let mut stdout_pipe = child.stdout.take().er(fail)?;
+    let mut stderr_pipe = child.stderr.take().er(fail)?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    let result = thread::scope(|scope| -> ErResult<(), RunBoundedError> {
+        let out = scope.spawn(|| stdout_pipe.read_to_end(&mut stdout));
+        let err = scope.spawn(|| stderr_pipe.read_to_end(&mut stderr));
+
+        let status = child.wait_timeout(Duration::from_secs(bounds.timeout_seconds));
+        let cleanup = match status {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) | Err(_) => stop_child(&mut child),
+        };
+
+        let out = join_reader(out, "stdout");
+        let err = join_reader(err, "stderr");
+        match status {
+            Ok(Some(status)) => {
+                er_all!(fail, [check_status(status), out, err])?;
+                Ok(())
+            }
+            Ok(None) => er_bail!(
+                RunBoundedError::timeout(program, bounds.timeout_seconds),
+                [cleanup, out, err]
+            ),
+            Err(error) => er_bail!(RunBoundedError::wait(program), [error, cleanup, out, err]),
         }
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+    });
 
-    match status {
-        None => Ok(ProbeExec::TimedOut {
-            timeout_seconds: bounds.timeout_seconds,
-            detail,
-        }),
-        Some(s) if s.success() => Ok(ProbeExec::Output(stdout)),
-        Some(s) => Ok(ProbeExec::Failed(format_exit_failure(s, &detail))),
-    }
+    result
+        .and_then(|()| serde_json::from_slice(&stdout).er(|| RunBoundedError::json(program)))
+        .er_save("stderr", || {
+            let text = String::from_utf8_lossy(&stderr);
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
 }
 
-fn read_pipe(pipe: Option<&mut impl std::io::Read>) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Some(p) = pipe {
-        let _ = p.read_to_end(&mut buf);
-    }
-    buf
+#[derive(Er)]
+pub struct JoinReaderError {
+    pub stream: &'static str,
 }
 
-fn format_exit_failure(status: ExitStatus, stderr: &str) -> String {
-    let base = match status.code() {
-        Some(code) => format!("exited with status {code}"),
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt as _;
-                match status.signal() {
-                    Some(sig) => format!("killed by signal {sig}"),
-                    None => "terminated abnormally".to_owned(),
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                "terminated abnormally".to_owned()
-            }
-        }
-    };
-    if stderr.is_empty() {
-        base
-    } else {
-        format!("{base}: {stderr}")
-    }
+fn join_reader(
+    reader: ScopedJoinHandle<'_, io::Result<usize>>,
+    stream: &'static str,
+) -> ErResult<usize, JoinReaderError> {
+    reader.join().er_panic(stream)?.er(stream)
+}
+
+#[derive(Er)]
+pub struct StopChildError;
+
+fn stop_child(child: &mut Child) -> ErResult<(), StopChildError> {
+    er_all!((), [child.kill(), child.wait()])?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn configure_rlimit_as(cmd: &mut Command, virtual_memory_kib: u64) {
-    use std::io;
     use std::os::unix::process::CommandExt as _;
 
     let requested = virtual_memory_kib.saturating_mul(1024);
@@ -166,33 +153,29 @@ fn configure_rlimit_as(cmd: &mut Command, virtual_memory_kib: u64) {
 
 #[cfg(test)]
 mod tests {
+    use er::{ErTest, er_assert_err};
+
     use super::*;
 
     #[test]
-    fn enforces_timeout_and_returns_stdout() {
-        let ok = run_bounded_command(
+    fn decodes_json_and_enforces_timeout() -> ErTest {
+        let value: u32 = run_bounded_json(
             Path::new("/bin/sh"),
-            &["-c", "printf hello"],
+            &["-c", "printf 42"],
             ProcessBounds::default(),
-        )
-        .unwrap_or_else(|e| panic!("{}", e.er_report()));
-        assert_eq!(ok, ProbeExec::Output(b"hello".to_vec()));
+        )?;
+        assert_eq!(value, 42);
 
-        let timed_out = run_bounded_command(
+        let timed_out = run_bounded_json::<()>(
             Path::new("/bin/sh"),
             &["-c", "exec sleep 5"],
             ProcessBounds {
                 timeout_seconds: 1,
                 virtual_memory_kib: 1_048_576,
             },
-        )
-        .unwrap_or_else(|e| panic!("{}", e.er_report()));
-        assert!(matches!(
-            timed_out,
-            ProbeExec::TimedOut {
-                timeout_seconds: 1,
-                ..
-            }
-        ));
+        );
+        er_assert_err!(timed_out, RunBoundedError::Timeout { .. });
+
+        Ok(())
     }
 }
